@@ -158,14 +158,20 @@ function getProductionStageColumns(stageFilter?: string): (ColumnDef & { sumKey?
   }
 
   // Default: ALL STAGES
+  const fmtAllUpstream = (v: any, row: any) => (row?.rowType === 'FINISHING' ? '—' : fmtNum(v));
   return [
     { header: 'CUTTING NO', width: 55, key: 'cuttingNo' },
     { header: 'DATE', width: 52, key: 'stageDate', format: fmtDate },
-    { header: 'GARMENT / STYLE', width: 109.28, key: 'productName' },
-    { header: 'CUT (YARD)', width: 48, align: 'center', key: 'cutQtyYards', format: fmtNum, sumKey: 'cutQtyYards' },
-    { header: 'LINE IN', width: 48, align: 'center', key: 'lineIntakeQty', format: fmtNum, sumKey: 'lineIntakeQty' },
-    { header: 'SEWN / WASH READY', width: 50, align: 'center', key: 'sewnQty', format: fmtNum, sumKey: 'sewnQty' },
-    { header: 'WASHED', width: 46, align: 'center', key: 'washedQty', format: fmtNum, sumKey: 'washedQty' },
+    {
+      header: 'GARMENT / STYLE',
+      width: 109.28,
+      key: 'productName',
+      format: (v, r) => (r?.rowType === 'FINISHING' && r?.sku ? `${v || 'Garment'} (${r.sku})` : String(v || '-')),
+    },
+    { header: 'CUT (YARD)', width: 48, align: 'center', key: 'cutQtyYards', format: fmtAllUpstream, sumKey: 'cutQtyYards' },
+    { header: 'LINE IN', width: 48, align: 'center', key: 'lineIntakeQty', format: fmtAllUpstream, sumKey: 'lineIntakeQty' },
+    { header: 'SEWN / WASH READY', width: 50, align: 'center', key: 'sewnQty', format: fmtAllUpstream, sumKey: 'sewnQty' },
+    { header: 'WASHED', width: 46, align: 'center', key: 'washedQty', format: fmtAllUpstream, sumKey: 'washedQty' },
     { header: 'FIN / SYNC', width: 52, align: 'center', key: 'finishedQty', format: fmtNum, sumKey: 'finishedQty' },
     { header: 'STATUS', width: 50, align: 'center', key: 'status', format: fmtStatus },
   ];
@@ -759,15 +765,21 @@ export class ReportPdfService {
     doc.fontSize(6.5).font('Helvetica-Bold').fillColor('#000000');
 
     let colX = startX;
+    const batchOnlyRows = rows.filter((r) => r?.rowType !== 'FINISHING');
+    const finOnlyRows = rows.filter((r) => r?.rowType === 'FINISHING');
+
     columns.forEach((col, idx) => {
       let cellText = '';
       if (idx === 0) {
         cellText = 'TOTAL';
       } else if (col.sumKey) {
-        const sumVal = rows.reduce((acc, r) => acc + (Number(r?.[col.sumKey!]) || 0), 0);
+        const sumVal = batchOnlyRows.reduce((acc, r) => acc + (Number(r?.[col.sumKey!]) || 0), 0);
         cellText = formatAmountNum(sumVal);
       } else if (col.key === 'status') {
-        cellText = `${rows.length} Batches`;
+        cellText =
+          finOnlyRows.length > 0
+            ? `${batchOnlyRows.length} Batches • ${finOnlyRows.length} Fin.`
+            : `${batchOnlyRows.length} Batches`;
       } else if (col.key === 'actionType') {
         cellText = `${rows.length} Records`;
       }
@@ -852,6 +864,33 @@ export class ReportPdfService {
     curY = this.drawTableHeader(doc, columns, curY);
 
     let rows = reportData.tableItems || [];
+    const normActiveStage = String(activeStage || 'ALL STAGES').toUpperCase().trim();
+    const isAllStagesPdf = !normActiveStage || normActiveStage === 'ALL' || normActiveStage === 'ALL STAGES';
+    const finItems = Array.isArray(reportData.finishingItems) ? reportData.finishingItems : [];
+    if (module === 'production' && isAllStagesPdf && finItems.length > 0) {
+      const mappedBatches = rows.map((b: any) => ({ ...b, rowType: 'BATCH' }));
+      const mappedFin = finItems.map((fin: any) => {
+        const act = String(fin?.actionType || 'IRON').toUpperCase();
+        return {
+          ...fin,
+          rowType: 'FINISHING',
+          cuttingNo: 'FINISHING',
+          stageDate: fin?.dateDisplay || (fin?.date ? String(fin.date).slice(0, 10) : ''),
+          productionDate: fin?.date || fin?.dateDisplay || '',
+          status: `FIN • ${act}`,
+          finishedQty: Number(fin?.quantity || 0),
+          cutQtyYards: 0,
+          lineIntakeQty: 0,
+          sewnQty: 0,
+          washedQty: 0,
+        };
+      });
+      rows = [...mappedBatches, ...mappedFin].sort((a: any, b: any) => {
+        const tsA = new Date(a.productionDate || a.stageDate || a.createdAt || a.date || 0).getTime() || 0;
+        const tsB = new Date(b.productionDate || b.stageDate || b.createdAt || b.date || 0).getTime() || 0;
+        return tsB - tsA;
+      });
+    }
     if (module === 'cheques') {
       rows = rows.map((r: any) => {
         const rawStatus = String(r.statusLabel || r.status || '').toUpperCase();

@@ -1271,10 +1271,21 @@ export class ReportService {
     });
 
     const normStageUpper = String(stageFilter || '').toUpperCase().trim();
+    const isAllStages = !normStageUpper || normStageUpper === 'ALL' || normStageUpper === 'ALL STAGES';
     const isFinishingStage =
       normStageUpper === 'FINISHING / PACKING' ||
       normStageUpper === 'FINISHING' ||
       normStageUpper === 'PACKING';
+    const isUpstreamOnlyStage = [
+      'CUTTING',
+      'SEWING LINE',
+      'SEWING',
+      'LINE',
+      'SEWING_SEWN',
+      'SEWING_WASH_READY',
+      'WASHING',
+      'WASH',
+    ].includes(normStageUpper);
 
     // Sum stage logs directly executed within the date range
     const logCutTotal = periodCutLogs.reduce((acc, c) => acc + (Number(c.quantityCut) || 0), 0);
@@ -1840,7 +1851,7 @@ export class ReportService {
         const { dateDisplay } = formatColomboDateAndTime(fl.date);
         getOrInitTrend(dateDisplay).finishedQty += Number(fl.quantity) || 0;
       });
-    } else if (normalizedViewMode === 'all') {
+    } else if (isAllStages || normalizedViewMode === 'all') {
       periodFinishingLogs.forEach((fl) => {
         const { dateDisplay } = formatColomboDateAndTime(fl.date);
         getOrInitTrend(dateDisplay).finishedQty += Number(fl.quantity) || 0;
@@ -1849,7 +1860,16 @@ export class ReportService {
 
     const dailyTrends = Object.values(dateTrendsMap).sort((a, b) => b.date.localeCompare(a.date));
 
-    const effectiveIronedPacked = isFinishingStage ? totalFinishingOutput : finalIronedPacked;
+    // Authoritative KPI Card #5 (IRONED & PACKED) uses finishing_logs for ALL STAGES and FINISHING / PACKING,
+    // and 0 for strictly upstream-only stages (CUTTING, SEWING LINE, WASHING).
+    const effectiveIronedPacked =
+      isFinishingStage || isAllStages
+        ? totalFinishingOutput
+        : isUpstreamOnlyStage
+        ? 0
+        : finalIronedPacked;
+    const effectiveTotalIronedQty = isFinishingStage || isAllStages ? totalIronedQty : 0;
+    const effectiveTotalPackedQty = isFinishingStage || isAllStages ? totalPackedQty : 0;
     const effectiveTotalBatches = isFinishingStage ? finishingRecordCount : totalBatches;
 
     return {
@@ -1881,8 +1901,8 @@ export class ReportService {
         totalForwardedToWash: finalTotalWashDispatch,
         inWashTotal: finalInWash,
         ironedAndPacked: effectiveIronedPacked,
-        totalIronedQty,
-        totalPackedQty,
+        totalIronedQty: effectiveTotalIronedQty,
+        totalPackedQty: effectiveTotalPackedQty,
         finishingRecordCount,
         fullyFinishedSynced: finalFullyFinishedSynced,
         // Legacy/backward compatibility keys
