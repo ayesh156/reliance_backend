@@ -172,7 +172,18 @@ function getProductionStageColumns(stageFilter?: string): (ColumnDef & { sumKey?
     { header: 'LINE IN', width: 48, align: 'center', key: 'lineIntakeQty', format: fmtAllUpstream, sumKey: 'lineIntakeQty' },
     { header: 'SEWN / WASH READY', width: 50, align: 'center', key: 'sewnQty', format: fmtAllUpstream, sumKey: 'sewnQty' },
     { header: 'WASHED', width: 46, align: 'center', key: 'washedQty', format: fmtAllUpstream, sumKey: 'washedQty' },
-    { header: 'FIN / SYNC', width: 52, align: 'center', key: 'finishedQty', format: fmtNum, sumKey: 'finishedQty' },
+    {
+      header: 'FINISHING',
+      width: 52,
+      align: 'center',
+      key: 'finishedQty',
+      format: (v, row) => {
+        if (row?.rowType === 'FINISHING') return fmtNum(row?.quantity ?? v);
+        const n = Number(v || 0);
+        return n > 0 ? fmtNum(n) : '—';
+      },
+      sumKey: 'finishedQty',
+    },
     { header: 'STATUS', width: 50, align: 'center', key: 'status', format: fmtStatus },
   ];
 }
@@ -417,8 +428,8 @@ function getModuleKpiCards(
       { label: card2Label, value: `${formatAmountNum(card2Val)} Pcs` },
       { label: card3Label, value: `${formatAmountNum(card3Val)} Pcs` },
       { label: '4. IN WASH / WASHED', value: `${formatAmountNum(sum.inWashTotal || 0)} Pcs` },
-      { label: '5. IRONED & PACKED', value: `${formatAmountNum(sum.ironedAndPacked || sum.completedQuantity || 0)} Pcs` },
-      { label: '6. FINISHED / SYNCED', value: `${formatAmountNum(sum.fullyFinishedSynced || sum.syncedToInventory || 0)} Pcs` }
+      { label: '5. TOTAL IRONED', value: `${Number(sum.totalIronedQty || 0).toLocaleString('en-LK')} Pcs` },
+      { label: '6. TOTAL PACKED', value: `${Number(sum.totalPackedQty || 0).toLocaleString('en-LK')} Pcs` }
     );
   } else if (module === 'suppliers') {
     cards.push(
@@ -767,14 +778,20 @@ export class ReportPdfService {
     let colX = startX;
     const batchOnlyRows = rows.filter((r) => r?.rowType !== 'FINISHING');
     const finOnlyRows = rows.filter((r) => r?.rowType === 'FINISHING');
+    const finIronSum = finOnlyRows.reduce((acc, r) => acc + (Number(r?.ironedQty) || 0), 0);
+    const finPackSum = finOnlyRows.reduce((acc, r) => acc + (Number(r?.packedQty) || 0), 0);
 
     columns.forEach((col, idx) => {
       let cellText = '';
       if (idx === 0) {
         cellText = 'TOTAL';
       } else if (col.sumKey) {
-        const sumVal = batchOnlyRows.reduce((acc, r) => acc + (Number(r?.[col.sumKey!]) || 0), 0);
-        cellText = formatAmountNum(sumVal);
+        if (col.key === 'finishedQty' && col.header === 'FINISHING') {
+          cellText = `Ironed: ${finIronSum.toLocaleString('en-LK')}\nPacked: ${finPackSum.toLocaleString('en-LK')}`;
+        } else {
+          const sumVal = batchOnlyRows.reduce((acc, r) => acc + (Number(r?.[col.sumKey!]) || 0), 0);
+          cellText = formatAmountNum(sumVal);
+        }
       } else if (col.key === 'status') {
         cellText =
           finOnlyRows.length > 0
