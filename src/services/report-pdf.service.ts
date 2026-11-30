@@ -126,14 +126,22 @@ function getProductionStageColumns(stageFilter?: string): (ColumnDef & { sumKey?
 
   if (norm === 'FINISHING / PACKING' || norm === 'FINISHING' || norm === 'PACKING') {
     return [
-      { header: 'CUTTING NO', width: 60, key: 'cuttingNo' },
-      { header: 'FIN DATE', width: 55, key: 'stageDate', format: fmtDate },
-      { header: 'GARMENT / STYLE', width: 140.28, key: 'productName' },
-      { header: 'RECEIVED', width: 52, align: 'center', key: 'receivedForFinishingQty', format: fmtNum, sumKey: 'receivedForFinishingQty' },
-      { header: 'PACKED', width: 52, align: 'center', key: 'finishedQty', format: fmtNum, sumKey: 'finishedQty' },
-      { header: 'SYNCED', width: 50, align: 'center', key: 'syncedToStockQty', format: fmtNum, sumKey: 'syncedToStockQty' },
-      { header: 'PEND SYNC', width: 51, align: 'center', key: 'pendingSyncQty', format: fmtNum, sumKey: 'pendingSyncQty' },
-      { header: 'STATUS', width: 50, align: 'center', key: 'status', format: fmtStatus },
+      {
+        header: 'DATE & TIME',
+        width: 90,
+        key: 'dateDisplay',
+        format: (v, r) => (r?.timeDisplay ? `${v || ''} ${r.timeDisplay}`.trim() : fmtDate(r?.date || v)),
+      },
+      {
+        header: 'GARMENT / STYLE',
+        width: 185.28,
+        key: 'productName',
+        format: (v, r) => (r?.sku ? `${v || 'Garment'} (${r.sku})` : String(v || 'Garment')),
+      },
+      { header: 'ACTION', width: 55, align: 'center', key: 'actionType' },
+      { header: 'IRONED', width: 60, align: 'right', key: 'ironedQty', format: fmtNum, sumKey: 'ironedQty' },
+      { header: 'PACKED', width: 60, align: 'right', key: 'packedQty', format: fmtNum, sumKey: 'packedQty' },
+      { header: 'QTY (PCS)', width: 60, align: 'right', key: 'quantity', format: fmtNum, sumKey: 'quantity' },
     ];
   }
 
@@ -359,6 +367,23 @@ function getModuleKpiCards(
     );
   } else if (module === 'production') {
     const normStage = String(stageFilter || '').toUpperCase();
+    const isFinishingStage =
+      normStage === 'FINISHING / PACKING' || normStage === 'FINISHING' || normStage === 'PACKING';
+
+    if (isFinishingStage) {
+      const finRows = tableItems || [];
+      const totalIronedQty = finRows.reduce((s, r) => s + Number(r.ironedQty || 0), 0);
+      const totalPackedQty = finRows.reduce((s, r) => s + Number(r.packedQty || 0), 0);
+      const totalFinishingOutput = totalIronedQty + totalPackedQty;
+      cards.push(
+        { label: '1. FINISHING RECORDS', value: `${finRows.length} Entries` },
+        { label: '2. TOTAL IRONED', value: `${totalIronedQty.toLocaleString('en-LK')} Pcs` },
+        { label: '3. TOTAL PACKED', value: `${totalPackedQty.toLocaleString('en-LK')} Pcs` },
+        { label: '4. TOTAL FINISHING OUTPUT', value: `${totalFinishingOutput.toLocaleString('en-LK')} Pcs` }
+      );
+      return cards;
+    }
+
     const isActiveMode = String(viewMode || 'all').toLowerCase() === 'active';
     const totalWashReadyOnLine =
       sum.washReadyOnLine !== undefined
@@ -743,6 +768,8 @@ export class ReportPdfService {
         cellText = formatAmountNum(sumVal);
       } else if (col.key === 'status') {
         cellText = `${rows.length} Batches`;
+      } else if (col.key === 'actionType') {
+        cellText = `${rows.length} Records`;
       }
       if (cellText) {
         doc.text(cellText, colX + 3, curY + 6, {

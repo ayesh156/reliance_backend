@@ -1205,9 +1205,76 @@ export class ReportService {
       // Finished: FinishingLog (Iron / Pack) within range
       prisma.finishingLog.findMany({
         where: { date: { gte: startDate, lte: endDate } },
-        select: { id: true, quantity: true, date: true, actionType: true, productId: true },
+        orderBy: { date: 'desc' },
+        include: {
+          product: {
+            select: {
+              id: true,
+              name: true,
+              variants: { take: 1, select: { sku: true } },
+              images: { take: 1, select: { imageUrl: true } },
+            },
+          },
+        },
       }),
     ]);
+
+    const formatColomboDateAndTime = (dt: Date | string) => {
+      const d = typeof dt === 'string' ? new Date(dt) : dt;
+      const dateDisplay = new Intl.DateTimeFormat('en-CA', {
+        timeZone: 'Asia/Colombo',
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+      }).format(d);
+      const timeDisplay = new Intl.DateTimeFormat('en-US', {
+        timeZone: 'Asia/Colombo',
+        hour: '2-digit',
+        minute: '2-digit',
+        hour12: true,
+      }).format(d);
+      return { dateDisplay, timeDisplay };
+    };
+
+    const totalIronedQty = periodFinishingLogs.reduce(
+      (acc, f) => acc + (String(f.actionType || '').toUpperCase() === 'IRON' ? Number(f.quantity) || 0 : 0),
+      0
+    );
+    const totalPackedQty = periodFinishingLogs.reduce(
+      (acc, f) => acc + (String(f.actionType || '').toUpperCase() === 'PACK' ? Number(f.quantity) || 0 : 0),
+      0
+    );
+    const totalFinishingOutput = totalIronedQty + totalPackedQty;
+    const finishingRecordCount = periodFinishingLogs.length;
+
+    const finishingItems = periodFinishingLogs.map((f) => {
+      const actionType: 'IRON' | 'PACK' =
+        String(f.actionType || '').toUpperCase() === 'PACK' ? 'PACK' : 'IRON';
+      const qty = Number(f.quantity) || 0;
+      const { dateDisplay, timeDisplay } = formatColomboDateAndTime(f.date);
+      const imgUrl = f.product?.images?.[0]?.imageUrl || null;
+      return {
+        id: f.id,
+        date: f.date instanceof Date ? f.date.toISOString() : String(f.date),
+        dateDisplay,
+        timeDisplay,
+        productId: f.productId,
+        productName: f.product?.name || `Product #${f.productId}`,
+        sku: f.product?.variants?.[0]?.sku || '',
+        imageUrl: imgUrl,
+        productImage: imgUrl,
+        actionType,
+        ironedQty: actionType === 'IRON' ? qty : 0,
+        packedQty: actionType === 'PACK' ? qty : 0,
+        quantity: qty,
+      };
+    });
+
+    const normStageUpper = String(stageFilter || '').toUpperCase().trim();
+    const isFinishingStage =
+      normStageUpper === 'FINISHING / PACKING' ||
+      normStageUpper === 'FINISHING' ||
+      normStageUpper === 'PACKING';
 
     // Sum stage logs directly executed within the date range
     const logCutTotal = periodCutLogs.reduce((acc, c) => acc + (Number(c.quantityCut) || 0), 0);
@@ -1766,24 +1833,41 @@ export class ReportService {
       });
     });
 
-    if (normalizedViewMode === 'all') {
+    if (isFinishingStage) {
+      // Populate 4. Finished / Packed trends strictly from FinishingLog grouped by Colombo YYYY-MM-DD
+      Object.keys(dateTrendsMap).forEach((k) => delete dateTrendsMap[k]);
       periodFinishingLogs.forEach((fl) => {
-        const dStr = new Date(fl.date).toISOString().split('T')[0];
-        getOrInitTrend(dStr).finishedQty += Number(fl.quantity) || 0;
+        const { dateDisplay } = formatColomboDateAndTime(fl.date);
+        getOrInitTrend(dateDisplay).finishedQty += Number(fl.quantity) || 0;
+      });
+    } else if (normalizedViewMode === 'all') {
+      periodFinishingLogs.forEach((fl) => {
+        const { dateDisplay } = formatColomboDateAndTime(fl.date);
+        getOrInitTrend(dateDisplay).finishedQty += Number(fl.quantity) || 0;
       });
     }
 
     const dailyTrends = Object.values(dateTrendsMap).sort((a, b) => b.date.localeCompare(a.date));
+
+    const effectiveIronedPacked = isFinishingStage ? totalFinishingOutput : finalIronedPacked;
+    const effectiveTotalBatches = isFinishingStage ? finishingRecordCount : totalBatches;
 
     return {
       module: 'production',
       stageFilter: stageFilter || 'ALL STAGES',
       viewMode: normalizedViewMode,
       dateFilter,
+      finishingSummary: {
+        totalIronedQty,
+        totalPackedQty,
+        totalFinishingOutput,
+        recordCount: finishingRecordCount,
+      },
+      finishingItems,
       summary: {
-        totalBatches,
+        totalBatches: effectiveTotalBatches,
         targetQuantity,
-        completedQuantity: finalIronedPacked,
+        completedQuantity: effectiveIronedPacked,
         totalMaterialCost: Math.round(totalMaterialCost * 100) / 100,
         // 6-Stage Production Funnel Metrics
         totalCutQtyYards: finalTotalCut,
@@ -1796,17 +1880,20 @@ export class ReportService {
         totalSewnOutput: finalTotalSewn,
         totalForwardedToWash: finalTotalWashDispatch,
         inWashTotal: finalInWash,
-        ironedAndPacked: finalIronedPacked,
+        ironedAndPacked: effectiveIronedPacked,
+        totalIronedQty,
+        totalPackedQty,
+        finishingRecordCount,
         fullyFinishedSynced: finalFullyFinishedSynced,
         // Legacy/backward compatibility keys
         totalMaterialsCut: finalTotalCut,
-        totalGarmentsFinished: finalIronedPacked,
+        totalGarmentsFinished: effectiveIronedPacked,
         pendingStockSync,
         syncedToInventory: finalFullyFinishedSynced,
         currentWip: finalInSewingWip,
         dailyTrends,
       },
-      tableItems: filteredTableItems,
+      tableItems: isFinishingStage ? finishingItems : filteredTableItems,
     };
   }
 
