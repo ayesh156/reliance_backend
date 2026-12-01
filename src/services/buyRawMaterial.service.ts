@@ -1,6 +1,7 @@
 import { prisma } from '../lib/prisma.ts';
 import { HttpException } from '../middleware/error.middleware.ts';
-import { PurchasePaymentStatus } from '@prisma/client';
+import { PurchasePaymentStatus, MaterialMovementType } from '@prisma/client';
+import { round2 } from '../utils/validators.ts';
 
 export interface CreatePurchaseItemDTO {
   rawMaterialItemId: number;
@@ -37,6 +38,26 @@ export interface CreateBuyRawMaterialDTO {
 }
 
 export class BuyRawMaterialService {
+  /**
+   * Anchors a purchase date to Asia/Colombo (+05:30) business hours so date-range
+   * filters on audit logs always match the actual PO calendar date.
+   */
+  private anchorPurchaseDateLK(raw?: string | Date | null): Date {
+    if (!raw) return new Date();
+    if (typeof raw === 'string') {
+      const ymdMatch = /^(\d{4})-(\d{1,2})-(\d{1,2})$/.exec(raw.trim());
+      if (ymdMatch) {
+        const yr = ymdMatch[1];
+        const mo = ymdMatch[2].padStart(2, '0');
+        const dy = ymdMatch[3].padStart(2, '0');
+        const d = new Date(`${yr}-${mo}-${dy}T09:00:00.000+05:30`);
+        return isNaN(d.getTime()) ? new Date() : d;
+      }
+    }
+    const parsed = new Date(raw);
+    return isNaN(parsed.getTime()) ? new Date() : parsed;
+  }
+
   /**
    * Fetch all purchases with shop, item counts, and payment ledger history
    */
@@ -370,6 +391,8 @@ export class BuyRawMaterialService {
       });
     }
 
+    const anchoredPurchaseDate = this.anchorPurchaseDateLK(data.purchaseDate);
+
     // Atomic Execution
     return await prisma.$transaction(async (tx) => {
       // 1. Create Purchase Entry
@@ -381,7 +404,7 @@ export class BuyRawMaterialService {
           paidAmount,
           paymentMethod: data.paymentMethod || 'CASH',
           paymentStatus,
-          purchaseDate: data.purchaseDate ? new Date(data.purchaseDate) : new Date(),
+          purchaseDate: anchoredPurchaseDate,
           notes: finalNotesPayload,
           items: {
             create: validatedItems,
@@ -419,9 +442,9 @@ export class BuyRawMaterialService {
           throw new HttpException(404, `Raw material item #${item.rawMaterialItemId} not found`);
         }
 
-        const oldStock = Number(currentItem.currentStock) || 0;
-        const oldAvgCost = Number(currentItem.unitCostAverage) || 0;
-        const newStock = oldStock + item.quantity;
+        const oldStock = round2(currentItem.currentStock);
+        const oldAvgCost = round2(currentItem.unitCostAverage);
+        const newStock = round2(oldStock + item.quantity);
 
         // Weighted Average Cost Calculation
         // New Avg = ((Old Stock * Old Avg) + (Incoming Qty * Incoming Unit Price)) / Total New Stock
@@ -435,6 +458,22 @@ export class BuyRawMaterialService {
           data: {
             currentStock: newStock,
             unitCostAverage: Math.round(newAvgCost * 100) / 100, // Round to 2 decimals
+          },
+        });
+
+        // Record STOCK_IN audit movement anchored to purchaseDate (+05:30)
+        await tx.rawMaterialMovement.create({
+          data: {
+            rawMaterialItemId: item.rawMaterialItemId,
+            movementType: MaterialMovementType.STOCK_IN,
+            quantity: item.quantity,
+            previousStock: oldStock,
+            newStock,
+            reference: `${finalInvoiceNo} — ${shop.name}`,
+            buyRawMaterialId: purchase.id,
+            garmentName: shop.name,
+            eventDate: anchoredPurchaseDate,
+            createdAt: anchoredPurchaseDate,
           },
         });
       }
@@ -560,8 +599,33 @@ export class BuyRawMaterialService {
     }
 
     const targetShopId = data.rawMaterialShopId ? Number(data.rawMaterialShopId) : existingPurchase.rawMaterialShopId;
+    const anchoredPurchaseDate = data.purchaseDate
+      ? this.anchorPurchaseDateLK(data.purchaseDate)
+      : existingPurchase.purchaseDate;
+    const finalInvoiceNo = data.invoiceNumber?.trim()
+      ? data.invoiceNumber.trim().toUpperCase()
+      : existingPurchase.invoiceNumber;
 
     return await prisma.$transaction(async (tx) => {
+      const targetShop = await tx.rawMaterialShop.findUnique({
+        where: { id: targetShopId },
+        select: { name: true },
+      });
+      const shopName = targetShop?.name || 'Supplier';
+
+      // Remove prior STOCK_IN movements for this purchase before re-applying updated items
+      await tx.rawMaterialMovement.deleteMany({
+        where: {
+          movementType: MaterialMovementType.STOCK_IN,
+          OR: [
+            { buyRawMaterialId: id },
+            ...(existingPurchase.invoiceNumber
+              ? [{ buyRawMaterialId: null, reference: { startsWith: `${existingPurchase.invoiceNumber} —` } }]
+              : []),
+          ],
+        },
+      });
+
       // 1. පැරණි stock ප්‍රමාණයන් නැවත rollback කිරීම
       for (const oldItem of existingPurchase.items) {
         const mat = await tx.rawMaterialItem.findUnique({ where: { id: oldItem.rawMaterialItemId } });
@@ -614,9 +678,9 @@ export class BuyRawMaterialService {
           throw new HttpException(404, `Raw material item #${item.rawMaterialItemId} not found`);
         }
 
-        const oldStock = Number(currentItem.currentStock) || 0;
-        const oldAvgCost = Number(currentItem.unitCostAverage) || 0;
-        const newStock = oldStock + item.quantity;
+        const oldStock = round2(currentItem.currentStock);
+        const oldAvgCost = round2(currentItem.unitCostAverage);
+        const newStock = round2(oldStock + item.quantity);
 
         const newAvgCost =
           newStock > 0
@@ -630,19 +694,35 @@ export class BuyRawMaterialService {
             unitCostAverage: Math.round(newAvgCost * 100) / 100,
           },
         });
+
+        // Record updated STOCK_IN audit movement anchored to purchaseDate (+05:30)
+        await tx.rawMaterialMovement.create({
+          data: {
+            rawMaterialItemId: item.rawMaterialItemId,
+            movementType: MaterialMovementType.STOCK_IN,
+            quantity: item.quantity,
+            previousStock: oldStock,
+            newStock,
+            reference: `${finalInvoiceNo || `PO-${id}`} — ${shopName}`,
+            buyRawMaterialId: id,
+            garmentName: shopName,
+            eventDate: anchoredPurchaseDate,
+            createdAt: anchoredPurchaseDate,
+          },
+        });
       }
 
       // 5. Purchase එක සහ එහි items (Prisma nested relation update)
       const updatedPurchase = await tx.buyRawMaterial.update({
         where: { id },
         data: {
-          invoiceNumber: data.invoiceNumber?.trim() ? data.invoiceNumber.trim().toUpperCase() : existingPurchase.invoiceNumber,
+          invoiceNumber: finalInvoiceNo,
           rawMaterialShopId: targetShopId,
           totalAmount,
           paidAmount,
           paymentMethod: data.paymentMethod || existingPurchase.paymentMethod,
           paymentStatus,
-          purchaseDate: data.purchaseDate ? new Date(data.purchaseDate) : existingPurchase.purchaseDate,
+          purchaseDate: anchoredPurchaseDate,
           notes: finalNotesPayload,
           items: {
             deleteMany: {}, // ⭐ සියලුම පැරණි line items ස්වයංක්‍රීයව ඉවත් කරයි
@@ -677,6 +757,19 @@ export class BuyRawMaterialService {
     const dueAmount = purchase.totalAmount - purchase.paidAmount;
 
     return await prisma.$transaction(async (tx) => {
+      // 0. Remove linked STOCK_IN movement records
+      await tx.rawMaterialMovement.deleteMany({
+        where: {
+          movementType: MaterialMovementType.STOCK_IN,
+          OR: [
+            { buyRawMaterialId: id },
+            ...(purchase.invoiceNumber
+              ? [{ buyRawMaterialId: null, reference: { startsWith: `${purchase.invoiceNumber} —` } }]
+              : []),
+          ],
+        },
+      });
+
       // 1. Rollback stock quantities with safety check to prevent negative stocks
       for (const item of purchase.items) {
         const currentItem = await tx.rawMaterialItem.findUnique({

@@ -1068,22 +1068,24 @@ export class ReportService {
     }
 
     const tableItems = materials.map((mat) => {
-      const stock = Number(mat.currentStock || 0);
+      const rawStock = Number(mat.currentStock || 0);
+      const availableStock = Math.max(0, rawStock);
+      const deficitQty = rawStock < 0 ? Math.round(Math.abs(rawStock) * 100) / 100 : 0;
       const unitCost = Number(mat.unitCostAverage || 0);
-      const val = stock * unitCost;
+      const val = availableStock * unitCost; // Never allow negative inventory valuation
 
       const cutForMat = materialCutMap.get(mat.id) || 0;
       const scrapForMat = materialScrapMap.get(mat.id) || 0;
       const wasteForMat = (materialWasteMap.get(mat.id) || 0) + scrapForMat;
-      const remainingForMat = stock;
+      const remainingForMat = availableStock;
 
-      totalStockUnits += stock;
+      totalStockUnits += availableStock;
       totalValuation += val;
       totalCutAmount += cutForMat;
       totalRemainingAmount += remainingForMat;
       totalWasteAmount += wasteForMat;
 
-      const isLow = stock <= mat.alertThreshold;
+      const isLow = rawStock <= mat.alertThreshold;
       if (isLow) lowStockCount += 1;
 
       periodScrapValuation += scrapForMat * unitCost;
@@ -1093,7 +1095,9 @@ export class ReportService {
         code: mat.code || `RM-${mat.id}`,
         name: mat.name,
         unit: mat.unit,
-        currentStock: Math.round(stock * 100) / 100,
+        currentStock: Math.round(availableStock * 100) / 100,
+        actualBalance: Math.round(rawStock * 100) / 100,
+        deficitQty,
         alertThreshold: mat.alertThreshold,
         unitCostAverage: Math.round(unitCost * 100) / 100,
         totalValuation: Math.round(val * 100) / 100,
@@ -1102,7 +1106,12 @@ export class ReportService {
         wasteAmount: Math.round(wasteForMat * 100) / 100,
         periodUsage: Math.round(cutForMat * 100) / 100,
         periodScrap: Math.round(scrapForMat * 100) / 100,
-        status: isLow ? ('Low Stock' as const) : ('Optimal' as const),
+        status:
+          deficitQty > 0
+            ? ('Stock Deficit' as const)
+            : isLow
+              ? ('Low Stock' as const)
+              : ('Optimal' as const),
       };
     });
 

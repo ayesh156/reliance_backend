@@ -4,6 +4,9 @@ import {
   deductMaterialStock,
   returnScrapMaterialStock,
   getMaterialMovementHistory,
+  reconcileMaterialLedger,
+  reconcileAllMaterialLedgers,
+  addOpeningStockAdjustment,
   updateMaterialMovement,
   deleteMaterialMovement,
 } from '../controllers/rawMaterialMovement.controller.ts';
@@ -15,10 +18,35 @@ const router = Router();
 router.get('/', verifyToken, rawMaterialItemController.getAll);
 // Endpoint to retrieve real-time auto-generated sequential code from Database
 router.get('/next-code', verifyToken, rawMaterialItemController.getNextCode);
+
+// Bulk Idempotent Ledger Reconciliation for ALL active raw materials (Admin & Staff)
+router.post(
+  '/reconcile-all',
+  verifyToken,
+  requireRole('ADMIN', 'STAFF'),
+  reconcileAllMaterialLedgers
+);
+
 router.get('/:id', verifyToken, rawMaterialItemController.getById);
 
 // ── Stock Movement & Audit Logs (Accessible to authenticated Staff & Admins) ──
 router.get('/:itemId/movements', verifyToken, getMaterialMovementHistory);
+
+// Idempotent Ledger Reconciliation (Admin & Staff)
+router.post(
+  '/:id/reconcile-ledger',
+  verifyToken,
+  requireRole('ADMIN', 'STAFF'),
+  reconcileMaterialLedger
+);
+
+// Opening Stock / Pre-System Balance Adjustment (Admin & Staff)
+router.post(
+  '/:id/opening-stock',
+  verifyToken,
+  requireRole('ADMIN', 'STAFF'),
+  addOpeningStockAdjustment
+);
 
 // Edit single movement audit record (Admin & Staff)
 router.put(

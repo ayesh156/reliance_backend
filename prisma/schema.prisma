@@ -632,12 +632,20 @@ model RawMaterialMovement {
   newStock          Float                @map("new_stock")      // Stock balance after
   reference         String?              @db.Text               // Reason/Batch/Style notes
   recordedBy        Int?                 @map("recorded_by")
+  productionOrderId Int?                 @map("production_order_id")
+  buyRawMaterialId  Int?                 @map("buy_raw_material_id")
+  garmentName       String?              @map("garment_name")
+  piecesCut         Int?                 @default(0) @map("pieces_cut")
+  eventDate         DateTime?            @map("event_date")
   
   createdAt         DateTime             @default(now()) @map("created_at")
 
   @@index([rawMaterialItemId])
   @@index([movementType])
   @@index([createdAt])
+  @@index([productionOrderId])
+  @@index([buyRawMaterialId])
+  @@index([eventDate])
   @@map("raw_material_movements")
 }
 

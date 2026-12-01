@@ -77,13 +77,8 @@ export const returnScrapMaterialStock = async (req: Request, res: Response, next
 };
 
 /**
- * Handle listing historical stock movements for a specific raw material item
- */
-/**
- * Handle listing historical stock movements for a specific raw material item with filters & pagination
- */
-/**
- * Handle listing historical stock movements for a specific raw material item
+ * Handle listing enriched historical stock movements for a specific raw material item
+ * with optional Asia/Colombo (+05:30) date-range and movementType filters.
  */
 export const getMaterialMovementHistory = async (req: Request, res: Response, next: NextFunction) => {
   try {
@@ -94,10 +89,85 @@ export const getMaterialMovementHistory = async (req: Request, res: Response, ne
       return res.status(400).json({ error: 'Valid raw material item ID is required' });
     }
 
-    // Clean service call returning all movement records for frontend client-side processing
-    const movements = await RawMaterialMovementService.getMaterialMovements(itemId);
+    const startDate = typeof req.query.startDate === 'string' ? req.query.startDate : undefined;
+    const endDate = typeof req.query.endDate === 'string' ? req.query.endDate : undefined;
+    const movementType = typeof req.query.movementType === 'string' ? req.query.movementType : undefined;
 
-    sendSuccess(res, movements);
+    const result = await RawMaterialMovementService.getMaterialMovements(itemId, {
+      startDate,
+      endDate,
+      movementType,
+    });
+
+    sendSuccess(res, result);
+  } catch (err) {
+    next(err);
+  }
+};
+
+/**
+ * Idempotently reconcile a raw material item's stock ledger:
+ * backfills missing purchase STOCK_INs, removes duplicate PRODUCTION_USEs,
+ * and replays running balances with non-negative clamping.
+ */
+export const reconcileMaterialLedger = async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const rawId = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id;
+    const itemId = parseInt(String(rawId), 10);
+
+    if (!itemId || isNaN(itemId) || itemId <= 0) {
+      return res.status(400).json({ error: 'Valid raw material item ID is required' });
+    }
+
+    const result = await RawMaterialMovementService.reconcileItemLedger(itemId);
+    sendSuccess(res, result);
+  } catch (err) {
+    next(err);
+  }
+};
+
+/**
+ * Bulk idempotent reconciliation across ALL active raw material items.
+ */
+export const reconcileAllMaterialLedgers = async (_req: Request, res: Response, next: NextFunction) => {
+  try {
+    const result = await RawMaterialMovementService.reconcileAllLedgers();
+    sendSuccess(res, result);
+  } catch (err) {
+    next(err);
+  }
+};
+
+/**
+ * Records a positive Opening Stock or Pre-System Balance Adjustment (AUDIT_ADJUST)
+ * and immediately replays the item's chronological ledger chain.
+ */
+export const addOpeningStockAdjustment = async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const rawId = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id;
+    const itemId = parseInt(String(rawId), 10);
+    if (!itemId || isNaN(itemId) || itemId <= 0) {
+      return res.status(400).json({ error: 'Valid raw material item ID is required' });
+    }
+
+    const rawUserId = (req as any).user?.userId;
+    const userId = rawUserId ? parseInt(String(rawUserId), 10) : undefined;
+    const { quantity, eventDate, reason } = req.body;
+    const qty = parseFloat(String(quantity));
+
+    if (isNaN(qty) || qty <= 0) {
+      return res.status(400).json({ error: 'Adjustment quantity must be a positive number' });
+    }
+
+    const result = await RawMaterialMovementService.addOpeningStockAdjustment({
+      rawMaterialItemId: itemId,
+      quantity: qty,
+      eventDate: typeof eventDate === 'string' && eventDate.trim() ? eventDate.trim() : undefined,
+      reason: typeof reason === 'string' && reason.trim() ? reason.trim().slice(0, 500) : undefined,
+      userId,
+    });
+
+    sendCreated(res, result);
   } catch (err) {
     next(err);
   }

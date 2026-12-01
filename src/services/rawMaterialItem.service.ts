@@ -1,6 +1,7 @@
 import { Prisma, RawMaterialUnit, MaterialMovementType } from '@prisma/client';
 import { prisma } from '../lib/prisma.ts';
 import { HttpException } from '../middleware/error.middleware.ts';
+import { round2 } from '../utils/validators.ts';
 
 export interface CreateRawMaterialItemDTO {
   name: string;
@@ -63,12 +64,18 @@ export class RawMaterialItemService {
       },
     });
 
+    const normalized = items.map((item) => ({
+      ...item,
+      currentStock: round2(item.currentStock),
+      unitCostAverage: round2(item.unitCostAverage),
+    }));
+
     // In-memory filter for low stock threshold if requested
     if (lowStockOnly) {
-      return items.filter((item) => item.currentStock <= item.alertThreshold);
+      return normalized.filter((item) => item.currentStock <= item.alertThreshold);
     }
 
-    return items;
+    return normalized;
   }
 
   /**

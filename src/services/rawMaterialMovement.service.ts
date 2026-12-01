@@ -1,8 +1,29 @@
 import { prisma } from '../lib/prisma.ts';
 import { HttpException } from '../middleware/error.middleware.ts';
 import { MaterialMovementType } from '@prisma/client';
+import { parseDateBoundaryLK, parseTargetProducts } from './production.service.ts';
+import { round2, formatQty2 } from '../utils/validators.ts';
+
+export interface MovementHistoryFilters {
+  startDate?: string;
+  endDate?: string;
+  movementType?: string;
+}
 
 export class RawMaterialMovementService {
+  /**
+   * Parses a custom date string in Asia/Colombo (+05:30) or falls back to current timestamp.
+   */
+  private static resolveEventDateLK(customDate?: string): Date {
+    if (!customDate) return new Date();
+    const ymd = /^(\d{4})-(\d{1,2})-(\d{1,2})$/.exec(customDate.trim());
+    if (ymd) {
+      const d = new Date(`${ymd[1]}-${ymd[2].padStart(2, '0')}-${ymd[3].padStart(2, '0')}T09:00:00.000+05:30`);
+      if (!isNaN(d.getTime())) return d;
+    }
+    const parsed = new Date(customDate);
+    return isNaN(parsed.getTime()) ? new Date() : parsed;
+  }
   /**
    * නිෂ්පාදන කටයුතු (Production cutting) හෝ හානිවීම් (Damage write-off) සඳහා Stock එකෙන් අඩු කිරීමේ function එක
    */
@@ -28,14 +49,15 @@ export class RawMaterialMovementService {
         throw new HttpException(404, 'Raw material item not found');
       }
 
-      if (item.currentStock < qty) {
+      if (round2(item.currentStock) < round2(qty)) {
         throw new HttpException(
           400,
-          `Insufficient stock. Available: ${item.currentStock} ${item.unit}, requested deduction: ${qty} ${item.unit}`
+          `Insufficient stock for ${item.name}: Available ${formatQty2(item.currentStock)} ${item.unit}, Requested ${formatQty2(qty)} ${item.unit}`
         );
       }
 
-      const updatedStock = item.currentStock - qty;
+      const updatedStock = Math.max(0, round2(item.currentStock - qty));
+      const eventTimestamp = this.resolveEventDateLK(data.customDate);
 
       // වත්මන් Stock ශේෂය update කිරීම
       const updatedItem = await tx.rawMaterialItem.update({
@@ -49,11 +71,12 @@ export class RawMaterialMovementService {
           rawMaterialItemId: item.id,
           movementType: data.movementType as MaterialMovementType,
           quantity: qty,
-          previousStock: item.currentStock,
+          previousStock: Math.max(0, item.currentStock),
           newStock: updatedStock,
           reference: data.reference || 'Production cutting deduction',
           recordedBy: data.userId || null,
-          createdAt: data.customDate ? new Date(data.customDate) : new Date(),
+          eventDate: eventTimestamp,
+          createdAt: eventTimestamp,
         },
       });
 
@@ -85,7 +108,8 @@ export class RawMaterialMovementService {
         throw new HttpException(404, 'Raw material item not found');
       }
 
-      const updatedStock = item.currentStock + qty;
+      const updatedStock = Math.max(0, round2(item.currentStock + qty));
+      const eventTimestamp = this.resolveEventDateLK(data.customDate);
 
       // Scrap return මඟින් Stock එක වැඩි කිරීම (Increment)
       const updatedItem = await tx.rawMaterialItem.update({
@@ -99,11 +123,12 @@ export class RawMaterialMovementService {
           rawMaterialItemId: item.id,
           movementType: MaterialMovementType.SCRAP_RETURN,
           quantity: qty,
-          previousStock: item.currentStock,
+          previousStock: Math.max(0, item.currentStock),
           newStock: updatedStock,
           reference: data.reference || 'Leftover scrap returned back to warehouse inventory',
           recordedBy: data.userId || null,
-          createdAt: data.customDate ? new Date(data.customDate) : new Date(),
+          eventDate: eventTimestamp,
+          createdAt: eventTimestamp,
         },
       });
 
@@ -112,41 +137,816 @@ export class RawMaterialMovementService {
   }
 
   /**
-   * Fetch paginated movement history with date range and type filters
+   * Resolves the authoritative ProductionOrder for a movement using:
+   * 1. Direct productionOrderId lookup.
+   * 2. Longest-match productionNo substring search inside movement.reference
+   *    (handles space-containing batch names like "Wennappuwa Cut Short" without truncation).
+   * 3. Regex batch code fallback (e.g. PRD-..., 13134-13633).
    */
-  /**
-   * Fetch all movement records for a specific raw material item ordered chronologically
-   */
-  static async getMaterialMovements(rawMaterialItemId: number) {
-    const itemId = Number(rawMaterialItemId);
+  private static resolveOrderForMovement<
+    T extends { id: number; productionNo: string }
+  >(
+    mov: { productionOrderId?: number | null; reference?: string | null },
+    sortedOrdersByLengthDesc: T[],
+    orderById: Map<number, T>,
+    orderByNo: Map<string, T>
+  ): T | undefined {
+    if (mov.productionOrderId) {
+      const direct = orderById.get(mov.productionOrderId);
+      if (direct) return direct;
+    }
 
-    let recalculatedStock = 0;
-    // Auto-reconcile and fix any broken ledger links in single transaction
-    await prisma.$transaction(async (tx) => {
-      recalculatedStock = await this.recalculateItemLedgerChain(tx, itemId);
-    });
+    const refUpper = (mov.reference || '').toUpperCase();
+    if (refUpper) {
+      for (const order of sortedOrdersByLengthDesc) {
+        const pNo = (order.productionNo || '').trim().toUpperCase();
+        if (pNo && refUpper.includes(pNo)) {
+          return order;
+        }
+      }
 
-    const items = await prisma.rawMaterialMovement.findMany({
-      where: {
-        rawMaterialItemId: itemId,
-      },
-      orderBy: [
-        { createdAt: 'desc' },
-        { id: 'desc' }
-      ],
-    });
+      const fallbackCode = this.extractBatchCodeFromRef(mov.reference || '');
+      if (fallbackCode) {
+        const byCode = orderByNo.get(fallbackCode);
+        if (byCode) return byCode;
+      }
+    }
 
-    return items;
+    return undefined;
   }
 
   /**
-   * Helper: Recalculate entire historical ledger chain for an item from bottom to top
-   * Uses strictly validated opening balance and sequential ID chaining
+   * Fetch enriched movement history for a raw material item with live GRN
+   * (BuyRawMaterialItem) synthesis/merge, longest-match batch resolution,
+   * chronological running balance replay, and Asia/Colombo (+05:30) filtering.
+   */
+  static async getMaterialMovements(
+    rawMaterialItemId: number,
+    filters: MovementHistoryFilters = {}
+  ) {
+    const itemId = Number(rawMaterialItemId);
+
+    const item = await prisma.rawMaterialItem.findUnique({
+      where: { id: itemId },
+      select: { id: true, name: true, code: true, unit: true, currentStock: true },
+    });
+
+    if (!item) {
+      throw new HttpException(404, 'Raw material item not found');
+    }
+
+    // Load persisted movements, ALL GRN line items for this material, and candidate ProductionOrders in parallel
+    const [rawMovements, grnItems, allOrders] = await Promise.all([
+      prisma.rawMaterialMovement.findMany({
+        where: { rawMaterialItemId: itemId },
+        orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+      }),
+      prisma.buyRawMaterialItem.findMany({
+        where: { rawMaterialItemId: itemId },
+        include: {
+          buyRawMaterial: {
+            include: { shop: { select: { id: true, name: true } } },
+          },
+        },
+        orderBy: { id: 'asc' },
+      }),
+      prisma.productionOrder.findMany({
+        select: {
+          id: true,
+          productionNo: true,
+          targetQuantity: true,
+          cutQty: true,
+          targetProducts: true,
+          product: { select: { name: true } },
+        },
+      }),
+    ]);
+
+    // Merge live GRN (BuyRawMaterialItem) STOCK_IN rows if missing from rawMovements
+    const matchedStockInIds = new Set<number>();
+    const mergedMovements: Array<any> = rawMovements.map((m) => ({ ...m, isFromGrn: false }));
+
+    for (const grnItem of grnItems) {
+      const po = grnItem.buyRawMaterial;
+      if (!po) continue;
+      const poNumber = po.invoiceNumber?.trim() || `PO-${po.id}`;
+      const shopName = po.shop?.name || 'Supplier';
+
+      const existingMatch = rawMovements.find((m) => {
+        if (m.movementType !== MaterialMovementType.STOCK_IN) return false;
+        if (matchedStockInIds.has(m.id)) return false;
+        if (m.buyRawMaterialId && m.buyRawMaterialId === po.id && Math.abs(Number(m.quantity) - Number(grnItem.quantity)) < 0.05) {
+          return true;
+        }
+        if (
+          po.invoiceNumber &&
+          (m.reference || '').toUpperCase().includes(po.invoiceNumber.toUpperCase()) &&
+          Math.abs(Number(m.quantity) - Number(grnItem.quantity)) < 0.05
+        ) {
+          return true;
+        }
+        return false;
+      });
+
+      if (existingMatch) {
+        matchedStockInIds.add(existingMatch.id);
+      } else {
+        const syntheticEntry = {
+          id: -grnItem.id,
+          rawMaterialItemId: itemId,
+          movementType: MaterialMovementType.STOCK_IN,
+          quantity: Number(grnItem.quantity),
+          previousStock: 0,
+          newStock: 0,
+          reference: `${poNumber} — ${shopName}`,
+          recordedBy: null,
+          productionOrderId: null,
+          buyRawMaterialId: po.id,
+          garmentName: shopName,
+          piecesCut: 0,
+          eventDate: po.purchaseDate,
+          createdAt: po.purchaseDate,
+          isFromGrn: true,
+        };
+        mergedMovements.push(syntheticEntry);
+
+        // Best-effort non-blocking backfill into raw_material_movements
+        prisma.rawMaterialMovement
+          .create({
+            data: {
+              rawMaterialItemId: itemId,
+              movementType: MaterialMovementType.STOCK_IN,
+              quantity: Number(grnItem.quantity),
+              previousStock: 0,
+              newStock: 0,
+              reference: `${poNumber} — ${shopName}`,
+              buyRawMaterialId: po.id,
+              garmentName: shopName,
+              eventDate: po.purchaseDate,
+              createdAt: po.purchaseDate,
+            },
+          })
+          .catch(() => {
+            // Non-blocking: live synthesized row is already included in response
+          });
+      }
+    }
+
+    // Replay chronological running balance across the complete merged timeline BEFORE filtering (unclamped)
+    const typePriority: Record<string, number> = {
+      AUDIT_ADJUST: 0,
+      STOCK_IN: 1,
+      SCRAP_RETURN: 2,
+      PRODUCTION_USE: 3,
+      DAMAGE_WASTE: 4,
+    };
+
+    mergedMovements.sort((a, b) => {
+      const ta = new Date(a.eventDate || a.createdAt).getTime();
+      const tb = new Date(b.eventDate || b.createdAt).getTime();
+      if (ta !== tb) return ta - tb;
+      const pa = typePriority[a.movementType] ?? 5;
+      const pb = typePriority[b.movementType] ?? 5;
+      if (pa !== pb) return pa - pb;
+      return a.id - b.id;
+    });
+
+    const round2 = (n: number) => Math.round(n * 100) / 100;
+    let runningBalance =
+      mergedMovements.length > 0
+        ? round2(Number(mergedMovements[0].previousStock) || 0)
+        : round2(Number(item.currentStock) || 0);
+
+    for (const mov of mergedMovements) {
+      const prev = runningBalance;
+      const qty = Math.max(0, Number(mov.quantity) || 0);
+      const isDeduction =
+        mov.movementType === MaterialMovementType.PRODUCTION_USE ||
+        mov.movementType === MaterialMovementType.DAMAGE_WASTE;
+      runningBalance = isDeduction
+        ? round2(runningBalance - qty)
+        : round2(runningBalance + qty);
+      mov.previousStock = prev;
+      mov.newStock = runningBalance;
+    }
+
+    const computedCurrentStock =
+      mergedMovements.length > 0 ? runningBalance : round2(Number(item.currentStock) || 0);
+
+    // Sort DESC for display (newest first)
+    mergedMovements.sort((a, b) => {
+      const ta = new Date(a.eventDate || a.createdAt).getTime();
+      const tb = new Date(b.eventDate || b.createdAt).getTime();
+      if (tb !== ta) return tb - ta;
+      return b.id - a.id;
+    });
+
+    // Build lookup maps for longest-match batch resolution and purchase shop resolution
+    const sortedOrdersByLengthDesc = [...allOrders].sort(
+      (a, b) => (b.productionNo?.length || 0) - (a.productionNo?.length || 0)
+    );
+    const prodById = new Map(allOrders.map((p) => [p.id, p]));
+    const prodByNo = new Map(allOrders.map((p) => [p.productionNo.trim().toUpperCase(), p]));
+
+    const poById = new Map(grnItems.filter((g) => g.buyRawMaterial).map((g) => [g.buyRawMaterial.id, g.buyRawMaterial]));
+    const poByNo = new Map(
+      grnItems
+        .filter((g) => g.buyRawMaterial?.invoiceNumber)
+        .map((g) => [g.buyRawMaterial.invoiceNumber!.trim().toUpperCase(), g.buyRawMaterial])
+    );
+
+    // Enrich each movement with garment/supplier description, reference code, and piecesCut
+    const enriched = mergedMovements.map((mov) => {
+      const ref = mov.reference || '';
+      const effectiveDate = mov.eventDate || mov.createdAt;
+      const poMatch = /\b(PO-\d+)\b/i.exec(ref);
+
+      const linkedOrder =
+        mov.movementType === MaterialMovementType.PRODUCTION_USE ||
+        mov.movementType === MaterialMovementType.SCRAP_RETURN
+          ? this.resolveOrderForMovement(mov, sortedOrdersByLengthDesc, prodById, prodByNo)
+          : undefined;
+
+      const linkedPo =
+        (mov.buyRawMaterialId ? poById.get(mov.buyRawMaterialId) : undefined) ||
+        (poMatch?.[1] ? poByNo.get(poMatch[1].toUpperCase()) : undefined);
+
+      let referenceCode = '-';
+      let itemDescription = ref || '-';
+      let piecesCut: number | null = null;
+
+      if (mov.movementType === MaterialMovementType.STOCK_IN) {
+        referenceCode = linkedPo?.invoiceNumber || poMatch?.[1]?.toUpperCase() || '-';
+        if (linkedPo?.shop?.name) {
+          itemDescription = linkedPo.shop.name;
+        } else if (mov.garmentName) {
+          itemDescription = mov.garmentName;
+        } else if (ref.includes('—')) {
+          itemDescription = ref.split('—').slice(1).join('—').trim() || ref;
+        }
+      } else if (
+        mov.movementType === MaterialMovementType.PRODUCTION_USE ||
+        mov.movementType === MaterialMovementType.SCRAP_RETURN
+      ) {
+        const fallbackCode = this.extractBatchCodeFromRef(ref);
+        referenceCode = linkedOrder?.productionNo || fallbackCode || '-';
+
+        // Resolve garment / style name from column, linked ProductionOrder, or reference fallback
+        let resolvedGarment = mov.garmentName || '';
+        if (!resolvedGarment && linkedOrder) {
+          const tpList = parseTargetProducts(linkedOrder.targetProducts);
+          const tpNames = Array.from(
+            new Set(tpList.map((t: any) => t?.productName).filter(Boolean))
+          );
+          resolvedGarment =
+            tpNames.length > 0 ? tpNames.join(', ') : linkedOrder.product?.name || '';
+        }
+        if (!resolvedGarment && ref) {
+          const cutParen = /\(([^()]+?)\s*-\s*[\d.]+\s*[A-Za-z]+/i.exec(ref);
+          const batchFor = /\bfor\s+(.+?)\s*\(/i.exec(ref);
+          resolvedGarment = cutParen?.[1]?.trim() || batchFor?.[1]?.trim() || ref;
+        }
+        itemDescription = resolvedGarment || ref || '-';
+
+        if (mov.movementType === MaterialMovementType.PRODUCTION_USE) {
+          if (mov.piecesCut && mov.piecesCut > 0) {
+            piecesCut = mov.piecesCut;
+          } else if (linkedOrder) {
+            const tpList = parseTargetProducts(linkedOrder.targetProducts);
+            const tpCutSum = tpList.reduce(
+              (acc: number, t: any) => acc + (Number(t?.cutQty ?? t?.plannedQty) || 0),
+              0
+            );
+            const resolved = linkedOrder.cutQty || tpCutSum || linkedOrder.targetQuantity || 0;
+            piecesCut = resolved > 0 ? resolved : null;
+          }
+        }
+      }
+
+      return {
+        ...mov,
+        eventDate: effectiveDate,
+        unit: item.unit,
+        referenceCode,
+        itemDescription,
+        piecesCut,
+      };
+    });
+
+    // Apply optional Asia/Colombo (+05:30) date-range and movementType filters
+    const startBound = parseDateBoundaryLK(filters.startDate, false);
+    const endBound = parseDateBoundaryLK(filters.endDate, true);
+    const filterType = filters.movementType && filters.movementType !== 'ALL' ? filters.movementType : null;
+
+    const filtered = enriched.filter((m) => {
+      if (filterType && m.movementType !== filterType) return false;
+      const dt = new Date(m.eventDate);
+      if (startBound && dt < startBound) return false;
+      if (endBound && dt > endBound) return false;
+      return true;
+    });
+
+    // Compute range KPI summary (deduplicating piecesCut by productionOrderId / referenceCode)
+    let totalIn = 0;
+    let totalAdjustmentsIn = 0;
+    let totalOut = 0;
+    let totalScrapReturned = 0;
+    let totalPiecesCut = 0;
+    const seenPieceBatchKeys = new Set<string>();
+
+    for (const m of filtered) {
+      const q = Number(m.quantity) || 0;
+      if (m.movementType === MaterialMovementType.STOCK_IN) {
+        totalIn += q;
+      } else if (m.movementType === MaterialMovementType.AUDIT_ADJUST) {
+        totalAdjustmentsIn += q;
+      } else if (m.movementType === MaterialMovementType.SCRAP_RETURN) {
+        totalScrapReturned += q;
+      } else if (
+        m.movementType === MaterialMovementType.PRODUCTION_USE ||
+        m.movementType === MaterialMovementType.DAMAGE_WASTE
+      ) {
+        totalOut += q;
+      }
+
+      if (m.movementType === MaterialMovementType.PRODUCTION_USE && m.piecesCut) {
+        const pieceKey = m.productionOrderId
+          ? `ID:${m.productionOrderId}`
+          : m.referenceCode && m.referenceCode !== '-'
+            ? `REF:${String(m.referenceCode).trim().toUpperCase()}`
+            : `MOV:${m.id}`;
+        if (!seenPieceBatchKeys.has(pieceKey)) {
+          seenPieceBatchKeys.add(pieceKey);
+          totalPiecesCut += Number(m.piecesCut) || 0;
+        }
+      }
+    }
+
+    const actualBalance = round2(computedCurrentStock);
+    const availableStock = Math.max(0, actualBalance);
+    const deficitQty = actualBalance < 0 ? round2(Math.abs(actualBalance)) : 0;
+
+    return {
+      movements: filtered,
+      summary: {
+        totalIn: round2(totalIn),
+        totalAdjustmentsIn: round2(totalAdjustmentsIn),
+        totalOut: round2(totalOut),
+        totalScrapReturned: round2(totalScrapReturned),
+        totalPiecesCut,
+        netChange: round2(totalIn + totalAdjustmentsIn + totalScrapReturned - totalOut),
+        actualBalance,
+        availableStock,
+        deficitQty,
+        currentStock: actualBalance,
+        unit: item.unit,
+      },
+      item: {
+        ...item,
+        currentStock: actualBalance,
+      },
+    };
+  }
+
+  /**
+   * Formats a Date into YYYY-MM-DD in Asia/Colombo (+05:30) for reliable same-day grouping.
+   */
+  private static toColomboYMD(dt: Date | string): string {
+    const d = new Date(dt);
+    if (isNaN(d.getTime())) return '1970-01-01';
+    return new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Asia/Colombo',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).format(d);
+  }
+
+  /**
+   * Extracts a canonical batch/production number from a movement reference string.
+   */
+  private static extractBatchCodeFromRef(ref: string): string | null {
+    if (!ref) return null;
+    const hashMatch = /#([A-Za-z0-9_-]+)/i.exec(ref);
+    if (hashMatch?.[1]) return hashMatch[1].toUpperCase();
+    const prdMatch = /\b(PRD-[A-Za-z0-9-]+)\b/i.exec(ref);
+    if (prdMatch?.[1]) return prdMatch[1].toUpperCase();
+    const rangeMatch = /\b(\d{4,}-\d{4,})\b/.exec(ref);
+    if (rangeMatch?.[1]) return rangeMatch[1].toUpperCase();
+    return null;
+  }
+
+  /**
+   * Idempotent Ledger Reconciliation:
+   * 1. Backfills missing STOCK_IN movements for ALL BuyRawMaterialItem purchases (e.g. PO-0005)
+   *    and repairs missing buyRawMaterialId/eventDate on existing STOCK_IN rows.
+   * 2. Deduplicates PRODUCTION_USE rows by (canonicalBatchKey, roundedQty, colomboDateYMD)
+   *    and backfills any missing PRODUCTION_USE movements from ProductionMaterialUsage.
+   * 3. Replays all movements chronologically (STOCK_IN before PRODUCTION_USE on ties)
+   *    with non-negative stock clamping (>= 0) and updates RawMaterialItem.currentStock.
+   */
+  static async reconcileItemLedger(rawMaterialItemId: number) {
+    const itemId = Number(rawMaterialItemId);
+
+    return prisma.$transaction(async (tx) => {
+      const item = await tx.rawMaterialItem.findUnique({
+        where: { id: itemId },
+      });
+
+      if (!item) {
+        throw new HttpException(404, 'Raw material item not found');
+      }
+
+      let insertedPurchasesCount = 0;
+      let insertedCutsCount = 0;
+      let removedDuplicatesCount = 0;
+
+      // 1. Backfill missing STOCK_IN movements from BuyRawMaterialItem
+      const purchaseItems = await tx.buyRawMaterialItem.findMany({
+        where: { rawMaterialItemId: itemId },
+        include: {
+          buyRawMaterial: {
+            include: { shop: true },
+          },
+        },
+        orderBy: { id: 'asc' },
+      });
+
+      const existingStockIns = await tx.rawMaterialMovement.findMany({
+        where: {
+          rawMaterialItemId: itemId,
+          movementType: MaterialMovementType.STOCK_IN,
+        },
+      });
+
+      const matchedMovementIds = new Set<number>();
+
+      for (const pItem of purchaseItems) {
+        const po = pItem.buyRawMaterial;
+        const poNumber = po.invoiceNumber?.trim() || `PO-${po.id}`;
+        const shopName = po.shop?.name || 'Supplier';
+
+        const match = existingStockIns.find((mov) => {
+          if (matchedMovementIds.has(mov.id)) return false;
+          if (mov.buyRawMaterialId && mov.buyRawMaterialId === po.id && Math.abs(mov.quantity - pItem.quantity) < 0.01) {
+            return true;
+          }
+          if (
+            !mov.buyRawMaterialId &&
+            po.invoiceNumber &&
+            (mov.reference || '').toUpperCase().includes(po.invoiceNumber.toUpperCase()) &&
+            Math.abs(mov.quantity - pItem.quantity) < 0.01
+          ) {
+            return true;
+          }
+          return false;
+        });
+
+        if (match) {
+          matchedMovementIds.add(match.id);
+          // Repair missing metadata or eventDate on existing STOCK_IN row
+          if (!match.buyRawMaterialId || !match.eventDate || !match.garmentName) {
+            await tx.rawMaterialMovement.update({
+              where: { id: match.id },
+              data: {
+                buyRawMaterialId: po.id,
+                garmentName: match.garmentName || shopName,
+                eventDate: match.eventDate || po.purchaseDate,
+              },
+            });
+          }
+        } else {
+          await tx.rawMaterialMovement.create({
+            data: {
+              rawMaterialItemId: itemId,
+              movementType: MaterialMovementType.STOCK_IN,
+              quantity: pItem.quantity,
+              previousStock: 0,
+              newStock: 0,
+              reference: `${poNumber} — ${shopName}`,
+              buyRawMaterialId: po.id,
+              garmentName: shopName,
+              eventDate: po.purchaseDate,
+              createdAt: po.purchaseDate,
+            },
+          });
+          insertedPurchasesCount++;
+        }
+      }
+
+      // 2. Authoritative PRODUCTION_USE sync directly against ProductionMaterialUsage
+      const [prodMovements, scrapMovements, allCandidateOrders, usages] = await Promise.all([
+        tx.rawMaterialMovement.findMany({
+          where: {
+            rawMaterialItemId: itemId,
+            movementType: MaterialMovementType.PRODUCTION_USE,
+          },
+          orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+        }),
+        tx.rawMaterialMovement.findMany({
+          where: {
+            rawMaterialItemId: itemId,
+            movementType: MaterialMovementType.SCRAP_RETURN,
+          },
+          orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+        }),
+        tx.productionOrder.findMany({
+          select: {
+            id: true,
+            productionNo: true,
+            status: true,
+            targetQuantity: true,
+            cutQty: true,
+            targetProducts: true,
+            productionDate: true,
+            product: { select: { name: true } },
+          },
+        }),
+        tx.productionMaterialUsage.findMany({
+          where: { rawMaterialId: itemId },
+          include: {
+            productionOrder: {
+              include: { product: { select: { name: true } } },
+            },
+          },
+          orderBy: { id: 'asc' },
+        }),
+      ]);
+
+      const sortedOrdersByLengthDesc = [...allCandidateOrders].sort(
+        (a, b) => (b.productionNo?.length || 0) - (a.productionNo?.length || 0)
+      );
+      const orderById = new Map(allCandidateOrders.map((o) => [o.id, o]));
+      const orderByNo = new Map(allCandidateOrders.map((o) => [o.productionNo.trim().toUpperCase(), o]));
+
+      // Map each existing PRODUCTION_USE movement to its resolved ProductionOrder (if any)
+      const movResolvedOrder = new Map<number, (typeof allCandidateOrders)[number] | undefined>();
+      for (const mov of prodMovements) {
+        movResolvedOrder.set(
+          mov.id,
+          this.resolveOrderForMovement(mov, sortedOrdersByLengthDesc, orderById, orderByNo)
+        );
+      }
+
+      const duplicateIdsToDelete: number[] = [];
+      const handledMovementIds = new Set<number>();
+      const activeUsageOrderIds = new Set<number>();
+
+      // 2a. Enforce strictly 1 authoritative PRODUCTION_USE row per active ProductionMaterialUsage
+      for (const usage of usages) {
+        const order = usage.productionOrder;
+        if (!order || order.status === 'CANCELLED') continue;
+
+        const usedQty = Number(usage.issuedQty || usage.netConsumedQty || 0);
+        if (usedQty <= 0) continue;
+
+        activeUsageOrderIds.add(order.id);
+
+        const tpList = parseTargetProducts(order.targetProducts);
+        const tpNames = Array.from(new Set(tpList.map((t: any) => t?.productName).filter(Boolean)));
+        const garmentName = tpNames.length > 0 ? tpNames.join(', ') : order.product?.name || 'Garment';
+        const tpCutSum = tpList.reduce((s: number, t: any) => s + (Number(t?.cutQty ?? t?.plannedQty) || 0), 0);
+        const piecesCut = order.cutQty || tpCutSum || order.targetQuantity || 0;
+
+        const matchingRows = prodMovements.filter((m) => {
+          if (handledMovementIds.has(m.id)) return false;
+          const resolved = movResolvedOrder.get(m.id);
+          return resolved?.id === order.id;
+        });
+
+        if (matchingRows.length > 0) {
+          // Prefer existing row whose quantity already matches usedQty, otherwise keep first
+          const keeper =
+            matchingRows.find((m) => Math.abs(Number(m.quantity) - usedQty) < 0.01) || matchingRows[0];
+          for (const m of matchingRows) {
+            handledMovementIds.add(m.id);
+            if (m.id !== keeper.id) {
+              duplicateIdsToDelete.push(m.id);
+            }
+          }
+
+          await tx.rawMaterialMovement.update({
+            where: { id: keeper.id },
+            data: {
+              quantity: usedQty,
+              productionOrderId: order.id,
+              garmentName,
+              piecesCut,
+              reference: `Cutting log for Batch #${order.productionNo} (${garmentName} - ${usedQty} ${item.unit})`,
+              eventDate: order.productionDate,
+              createdAt: order.productionDate,
+            },
+          });
+        } else {
+          await tx.rawMaterialMovement.create({
+            data: {
+              rawMaterialItemId: itemId,
+              movementType: MaterialMovementType.PRODUCTION_USE,
+              quantity: usedQty,
+              previousStock: 0,
+              newStock: 0,
+              reference: `Cutting log for Batch #${order.productionNo} (${garmentName} - ${usedQty} ${item.unit})`,
+              productionOrderId: order.id,
+              garmentName,
+              piecesCut,
+              eventDate: order.productionDate,
+              createdAt: order.productionDate,
+            },
+          });
+          insertedCutsCount++;
+        }
+
+        // Verify SCRAP_RETURN exists if returnedQty > 0
+        const returnedQty = Number(usage.returnedQty || 0);
+        if (returnedQty > 0) {
+          const hasScrap = scrapMovements.some(
+            (s) =>
+              s.productionOrderId === order.id ||
+              (s.reference || '').toUpperCase().includes(order.productionNo.trim().toUpperCase())
+          );
+          if (!hasScrap) {
+            await tx.rawMaterialMovement.create({
+              data: {
+                rawMaterialItemId: itemId,
+                movementType: MaterialMovementType.SCRAP_RETURN,
+                quantity: returnedQty,
+                previousStock: 0,
+                newStock: 0,
+                reference: `Scrap return for Batch #${order.productionNo} (${garmentName})`,
+                productionOrderId: order.id,
+                garmentName,
+                eventDate: order.productionDate,
+                createdAt: order.productionDate,
+              },
+            });
+          }
+        }
+      }
+
+      // 2b. Handle remaining PRODUCTION_USE movements (cancelled orders or legacy orphans)
+      const orphanSeenKeys = new Map<string, number>();
+      for (const mov of prodMovements) {
+        if (handledMovementIds.has(mov.id)) continue;
+
+        const resolved = movResolvedOrder.get(mov.id);
+        if (resolved && (resolved.status === 'CANCELLED' || activeUsageOrderIds.has(resolved.id))) {
+          duplicateIdsToDelete.push(mov.id);
+          continue;
+        }
+
+        const normalizedRef = (mov.reference || '').trim().toUpperCase().replace(/\s+/g, ' ');
+        const qtyKey = Math.round(Math.abs(Number(mov.quantity) || 0) * 100);
+        const dateKey = this.toColomboYMD(mov.eventDate || mov.createdAt);
+        const orphanKey = `${normalizedRef}|${qtyKey}|${dateKey}`;
+
+        if (orphanSeenKeys.has(orphanKey)) {
+          duplicateIdsToDelete.push(mov.id);
+        } else {
+          orphanSeenKeys.set(orphanKey, mov.id);
+        }
+      }
+
+      if (duplicateIdsToDelete.length > 0) {
+        await tx.rawMaterialMovement.deleteMany({
+          where: { id: { in: duplicateIdsToDelete } },
+        });
+        removedDuplicatesCount = duplicateIdsToDelete.length;
+      }
+
+      // 3. Chronological replay with true unclamped running balance
+      const finalStock = await this.recalculateItemLedgerChain(tx, itemId);
+      const totalMovements = await tx.rawMaterialMovement.count({
+        where: { rawMaterialItemId: itemId },
+      });
+
+      return {
+        itemId,
+        insertedPurchasesCount,
+        insertedCutsCount,
+        removedDuplicatesCount,
+        finalStock,
+        totalMovements,
+      };
+    });
+  }
+
+  /**
+   * Records a positive Opening Stock or Pre-System Balance Adjustment (AUDIT_ADJUST)
+   * and immediately replays the item's chronological ledger chain so historical
+   * deficits reconcile cleanly without creating fake supplier invoices.
+   */
+  static async addOpeningStockAdjustment(data: {
+    rawMaterialItemId: number;
+    quantity: number;
+    eventDate?: string;
+    reason?: string;
+    userId?: number;
+  }) {
+    const itemId = Number(data.rawMaterialItemId);
+    const qty = Math.round((Number(data.quantity) || 0) * 100) / 100;
+    if (qty <= 0) {
+      throw new HttpException(400, 'Adjustment quantity must be greater than zero');
+    }
+
+    const eventTimestamp = this.resolveEventDateLK(data.eventDate);
+    const reason =
+      data.reason?.trim() || 'Opening Stock / Pre-System Balance Adjustment';
+
+    return prisma.$transaction(async (tx) => {
+      const item = await tx.rawMaterialItem.findUnique({
+        where: { id: itemId },
+      });
+
+      if (!item) {
+        throw new HttpException(404, 'Raw material item not found');
+      }
+
+      const movement = await tx.rawMaterialMovement.create({
+        data: {
+          rawMaterialItemId: itemId,
+          movementType: MaterialMovementType.AUDIT_ADJUST,
+          quantity: qty,
+          previousStock: 0,
+          newStock: 0,
+          reference: reason,
+          garmentName: 'Opening / Stock Adjustment',
+          recordedBy: data.userId || null,
+          eventDate: eventTimestamp,
+          createdAt: eventTimestamp,
+        },
+      });
+
+      const finalStock = await this.recalculateItemLedgerChain(tx, itemId);
+      const updatedItem = await tx.rawMaterialItem.findUnique({
+        where: { id: itemId },
+      });
+
+      return {
+        movement,
+        item: updatedItem,
+        finalStock,
+      };
+    });
+  }
+
+  /**
+   * Bulk idempotent reconciliation across ALL active RawMaterialItems.
+   */
+  static async reconcileAllLedgers() {
+    const items = await prisma.rawMaterialItem.findMany({
+      where: { isActive: true },
+      select: { id: true, name: true, code: true },
+      orderBy: { id: 'asc' },
+    });
+
+    let purchasesBackfilled = 0;
+    let cutsBackfilled = 0;
+    let duplicatesRemoved = 0;
+    const itemsFixed: Array<{
+      id: number;
+      name: string;
+      code: string | null;
+      insertedPurchasesCount: number;
+      insertedCutsCount: number;
+      removedDuplicatesCount: number;
+      finalStock: number;
+    }> = [];
+
+    for (const item of items) {
+      const res = await this.reconcileItemLedger(item.id);
+      purchasesBackfilled += res.insertedPurchasesCount;
+      cutsBackfilled += res.insertedCutsCount;
+      duplicatesRemoved += res.removedDuplicatesCount;
+      if (res.insertedPurchasesCount > 0 || res.insertedCutsCount > 0 || res.removedDuplicatesCount > 0) {
+        itemsFixed.push({
+          id: item.id,
+          name: item.name,
+          code: item.code,
+          insertedPurchasesCount: res.insertedPurchasesCount,
+          insertedCutsCount: res.insertedCutsCount,
+          removedDuplicatesCount: res.removedDuplicatesCount,
+          finalStock: res.finalStock,
+        });
+      }
+    }
+
+    return {
+      totalItemsReconciled: items.length,
+      purchasesBackfilled,
+      cutsBackfilled,
+      duplicatesRemoved,
+      itemsFixed,
+    };
+  }
+
+  /**
+   * Helper: Recalculate entire historical ledger chain for an item from bottom to top.
+   * Sorts chronologically by eventDate (fallback createdAt), placing AUDIT_ADJUST/STOCK_IN
+   * before deductions on identical timestamps, and computes the true unclamped running balance.
    */
   public static async recalculateItemLedgerChain(tx: any, rawMaterialItemId: number) {
     const itemId = Number(rawMaterialItemId);
 
-    // කාලානුක්‍රමිකව ආරම්භක record එකේ සිට අලුත්ම record එක දක්වා නිවැරදි ID පිළිවෙළට ගැනීම
     const allMovements = await tx.rawMaterialMovement.findMany({
       where: { rawMaterialItemId: itemId },
       orderBy: [
@@ -157,25 +957,45 @@ export class RawMaterialMovementService {
 
     if (allMovements.length === 0) {
       const currentItem = await tx.rawMaterialItem.findUnique({ where: { id: itemId } });
-      return currentItem?.currentStock || 0;
+      return Math.round((Number(currentItem?.currentStock) || 0) * 100) / 100;
     }
 
-    // මුල්ම record එකේ නියම ආරම්භක stock balance එක නිවැරදිව තහවුරු කිරීම
-    let runningBalance = Number(allMovements[0].previousStock) || 0;
+    const typePriority: Record<string, number> = {
+      AUDIT_ADJUST: 0,
+      STOCK_IN: 1,
+      SCRAP_RETURN: 2,
+      PRODUCTION_USE: 3,
+      DAMAGE_WASTE: 4,
+    };
+
+    // Sort strictly by authoritative eventDate (fallback createdAt), then type priority, then id
+    allMovements.sort((a: any, b: any) => {
+      const ta = new Date(a.eventDate || a.createdAt).getTime();
+      const tb = new Date(b.eventDate || b.createdAt).getTime();
+      if (ta !== tb) return ta - tb;
+      const pa = typePriority[a.movementType] ?? 5;
+      const pb = typePriority[b.movementType] ?? 5;
+      if (pa !== pb) return pa - pb;
+      return a.id - b.id;
+    });
+
+    const round2 = (n: number) => Math.round(n * 100) / 100;
+
+    // True unclamped opening balance before the first movement
+    let runningBalance = round2(Number(allMovements[0].previousStock) || 0);
 
     for (const mov of allMovements) {
       const prev = runningBalance;
-      const qty = Number(mov.quantity) || 0;
+      const qty = Math.max(0, Number(mov.quantity) || 0);
       const isDeduction =
         mov.movementType === 'PRODUCTION_USE' || mov.movementType === 'DAMAGE_WASTE';
 
       if (isDeduction) {
-        runningBalance = Math.round((runningBalance - qty) * 1000) / 1000;
+        runningBalance = round2(runningBalance - qty);
       } else {
-        runningBalance = Math.round((runningBalance + qty) * 1000) / 1000;
+        runningBalance = round2(runningBalance + qty);
       }
 
-      // Snapshot values දාමයක් ලෙස පිළිවෙළට update කිරීම
       await tx.rawMaterialMovement.update({
         where: { id: mov.id },
         data: {
@@ -185,7 +1005,6 @@ export class RawMaterialMovementService {
       });
     }
 
-    // අලුත්ම අවසාන නිවැරදි stock balance එක Material master table එකෙහි currentStock ලෙස update කිරීම
     await tx.rawMaterialItem.update({
       where: { id: itemId },
       data: { currentStock: runningBalance },
@@ -250,12 +1069,13 @@ export class RawMaterialMovementService {
         throw new HttpException(400, 'Quantity must be greater than zero');
       }
 
+      const resolvedDate = data.customDate ? this.resolveEventDateLK(data.customDate) : undefined;
       await tx.rawMaterialMovement.update({
         where: { id: movement.id },
         data: {
           quantity: newQty,
           reference: data.reference !== undefined ? data.reference.trim() : movement.reference,
-          createdAt: data.customDate ? new Date(data.customDate) : movement.createdAt,
+          ...(resolvedDate ? { eventDate: resolvedDate, createdAt: resolvedDate } : {}),
         },
       });
 

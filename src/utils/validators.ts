@@ -22,6 +22,26 @@ export const isValidSriLankanPhone = (phone: string): boolean => {
 };
 
 /**
+ * Rounds any numeric value cleanly to 2 decimal places using Number.EPSILON
+ * to eliminate IEEE 754 floating-point precision artifacts (e.g. 0.4000000000000057 -> 0.4).
+ * Normalizes NaN, non-finite values, and -0 to 0.
+ */
+export const round2 = (value: unknown): number => {
+  const num = Number(value);
+  if (!Number.isFinite(num)) return 0;
+  const rounded = Math.round((num + Number.EPSILON) * 100) / 100;
+  return Object.is(rounded, -0) ? 0 : rounded;
+};
+
+/**
+ * Formats any numeric value strictly to 2 decimal places as a string
+ * (e.g. 0.4000000000000057 -> "0.40", 20 -> "20.00") for API error messages and logs.
+ */
+export const formatQty2 = (value: unknown): string => {
+  return round2(value).toFixed(2);
+};
+
+/**
  * Backend Database Protection: Sanitize Numeric Financial & Inventory Values
  * සෘණ අගයන් සහ NaN මඟින් Database දෝෂ ඇතිවීම වළක්වයි
  */

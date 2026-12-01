@@ -3,17 +3,24 @@ import path from 'path';
 import fs from 'fs';
 import type { ReportModule } from './report.service.ts';
 
+/**
+ * Formats a Date strictly as "YYYY-MM-DD hh:mm AM/PM" in Asia/Colombo (+05:30).
+ */
 function formatReportTimestamp(date: Date = new Date()): string {
-  const yyyy = date.getFullYear();
-  const mm = String(date.getMonth() + 1).padStart(2, '0');
-  const dd = String(date.getDate()).padStart(2, '0');
-  let hours = date.getHours();
-  const minutes = String(date.getMinutes()).padStart(2, '0');
-  const ampm = hours >= 12 ? 'PM' : 'AM';
-  hours = hours % 12;
-  hours = hours ? hours : 12;
-  const hh = String(hours).padStart(2, '0');
-  return `${yyyy}-${mm}-${dd} ${hh}:${minutes} ${ampm}`;
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone: 'Asia/Colombo',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: true,
+  }).formatToParts(date);
+
+  const getPart = (type: Intl.DateTimeFormatPartTypes) =>
+    parts.find((p) => p.type === type)?.value || '';
+
+  return `${getPart('year')}-${getPart('month')}-${getPart('day')} ${getPart('hour').padStart(2, '0')}:${getPart('minute').padStart(2, '0')} ${getPart('dayPeriod').toUpperCase() || 'AM'}`;
 }
 
 function formatCurrency(val: number): string {
@@ -242,9 +249,18 @@ function getModuleColumns(module: ReportModule, stageFilter?: string): (ColumnDe
     case 'materials':
       return [
         { header: 'CODE', width: 70, key: 'code' },
-        { header: 'MATERIAL NAME', width: 130, key: 'name' },
+        { header: 'MATERIAL NAME', width: 120, key: 'name' },
         { header: 'UNIT', width: 45, align: 'center', key: 'unit' },
-        { header: 'BALANCE', width: 55, align: 'right', key: 'currentStock' },
+        {
+          header: 'BALANCE',
+          width: 65,
+          align: 'right',
+          key: 'currentStock',
+          format: (v, row) =>
+            Number(row?.deficitQty || 0) > 0
+              ? `0 (Deficit: -${row.deficitQty})`
+              : String(v ?? 0),
+        },
         { header: 'ALERT', width: 45, align: 'right', key: 'alertThreshold' },
         { header: 'AVG COST', width: 55, align: 'right', key: 'unitCostAverage', format: (v) => formatCurrency(v).replace('Rs. ', '') },
         { header: 'VALUATION', width: 65, align: 'right', key: 'totalValuation', format: (v) => formatCurrency(v).replace('Rs. ', '') },

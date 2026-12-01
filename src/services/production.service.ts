@@ -1,6 +1,7 @@
 import { prisma } from '../lib/prisma.ts';
 import { HttpException } from '../middleware/error.middleware.ts';
 import { MaterialMovementType } from '@prisma/client';
+import { round2, formatQty2 } from '../utils/validators.ts';
 
 export interface TargetProductMapping {
   productId: number;
@@ -495,35 +496,46 @@ export class ProductionService {
           throw new HttpException(404, `Raw material (ID: ${mat.rawMaterialId}) not found or inactive`);
         }
 
-        if (item.currentStock < mat.issuedQty) {
+        if (round2(item.currentStock) < round2(mat.issuedQty)) {
           throw new HttpException(
             400,
-            `Insufficient stock for "${item.name}". Available: ${item.currentStock} ${item.unit}, Required cut quantity: ${mat.issuedQty} ${item.unit}`
+            `Insufficient stock for "${item.name}". Available: ${formatQty2(item.currentStock)} ${item.unit}, Required cut quantity: ${formatQty2(mat.issuedQty)} ${item.unit}`
           );
         }
       }
 
-      // Deduct raw material stock and record movement
+      const resolvedGarmentName = allMappedProducts.length > 0
+        ? Array.from(new Set(allMappedProducts.map((p) => p.productName).filter(Boolean))).join(', ') || product.name
+        : product.name;
+      const totalCutQty = allMappedProducts.reduce((sum, p) => sum + (Number(p.cutQty) || 0), 0);
+      const resolvedPiecesCut = totalCutQty > 0 ? totalCutQty : targetQuantity;
+
+      const pendingCutMovements: Array<{
+        rawMaterialItemId: number;
+        quantity: number;
+        previousStock: number;
+        newStock: number;
+        reference: string;
+      }> = [];
+
+      // Deduct raw material stock and queue movement (persisted after productionOrder.id is created)
       for (const mat of sanitizedMaterials) {
         const item = rmMap.get(mat.rawMaterialId)!;
-        const newStock = Math.max(0, item.currentStock - mat.issuedQty);
+        const previousStock = Math.max(0, round2(item.currentStock));
+        const newStock = Math.max(0, round2(previousStock - mat.issuedQty));
 
         await tx.rawMaterialItem.update({
           where: { id: item.id },
           data: { currentStock: newStock },
         });
+        item.currentStock = newStock;
 
-        await tx.rawMaterialMovement.create({
-          data: {
-            rawMaterialItemId: item.id,
-            movementType: MaterialMovementType.PRODUCTION_USE,
-            quantity: mat.issuedQty,
-            previousStock: item.currentStock,
-            newStock: newStock,
-            reference: `Cutting log for Batch #${productionNo} (${product.name} - ${mat.issuedQty} ${item.unit}, ${mat.piecesCount} Rolls/Pcs)`,
-            recordedBy: userId || null,
-            createdAt: cutDate,
-          },
+        pendingCutMovements.push({
+          rawMaterialItemId: item.id,
+          quantity: mat.issuedQty,
+          previousStock,
+          newStock,
+          reference: `Cutting log for Batch #${productionNo} (${resolvedGarmentName} - ${mat.issuedQty} ${item.unit}, ${mat.piecesCount} Rolls/Pcs)`,
         });
 
         if (mat.unitCost === undefined) {
@@ -549,8 +561,6 @@ export class ProductionService {
           tp.washedQty = 0;
         });
       }
-
-      const totalCutQty = allMappedProducts.reduce((sum, p) => sum + (Number(p.cutQty) || 0), 0);
 
       // Create ProductionOrder with optional finished log
       const productionOrder = await tx.productionOrder.create({
@@ -626,6 +636,26 @@ export class ProductionService {
           finishLogs: true,
         },
       });
+
+      // Record queued PRODUCTION_USE movements linked to the newly created productionOrder.id
+      for (const mov of pendingCutMovements) {
+        await tx.rawMaterialMovement.create({
+          data: {
+            rawMaterialItemId: mov.rawMaterialItemId,
+            movementType: MaterialMovementType.PRODUCTION_USE,
+            quantity: mov.quantity,
+            previousStock: mov.previousStock,
+            newStock: mov.newStock,
+            reference: mov.reference,
+            recordedBy: userId || null,
+            productionOrderId: productionOrder.id,
+            garmentName: resolvedGarmentName,
+            piecesCut: resolvedPiecesCut,
+            eventDate: cutDate,
+            createdAt: cutDate,
+          },
+        });
+      }
 
       // Immediately record the initial stage activity log with unified summary
       let resolvedUserName = userName;
@@ -875,39 +905,43 @@ export class ProductionService {
           throw new HttpException(404, `Raw material (ID: ${mat.rawMaterialId}) not found or inactive`);
         }
 
-        if (item.currentStock < mat.netConsumedQty) {
+        if (round2(item.currentStock) < round2(mat.netConsumedQty)) {
           throw new HttpException(
             400,
-            `Insufficient stock for "${item.name}". Available: ${item.currentStock} ${item.unit}, Net consumed required: ${mat.netConsumedQty} ${item.unit}`
+            `Insufficient stock for "${item.name}". Available: ${formatQty2(item.currentStock)} ${item.unit}, Net consumed required: ${formatQty2(mat.netConsumedQty)} ${item.unit}`
           );
         }
       }
 
       const prodDate = payload.productionDate ? new Date(payload.productionDate) : new Date();
+      const pendingProdMovements: Array<{
+        rawMaterialItemId: number;
+        quantity: number;
+        previousStock: number;
+        newStock: number;
+        reference: string;
+      }> = [];
 
-      // 2. Decrement raw materials & record movements
+      // 2. Decrement raw materials & queue movements
       for (const mat of sanitizedMaterials) {
         const item = rmMap.get(mat.rawMaterialId)!;
-        const newStock = Math.max(0, item.currentStock - mat.netConsumedQty);
+        const previousStock = Math.max(0, round2(item.currentStock));
+        const newStock = Math.max(0, round2(previousStock - mat.netConsumedQty));
 
         await tx.rawMaterialItem.update({
           where: { id: item.id },
           data: { currentStock: newStock },
         });
+        item.currentStock = newStock;
 
-        // Movement audit record
+        // Movement audit record (persisted after productionOrder.id is created)
         if (mat.netConsumedQty > 0) {
-          await tx.rawMaterialMovement.create({
-            data: {
-              rawMaterialItemId: item.id,
-              movementType: MaterialMovementType.PRODUCTION_USE,
-              quantity: mat.netConsumedQty,
-              previousStock: item.currentStock,
-              newStock: newStock,
-              reference: `Production batch #${productionNo} for ${product.name} (Issued: ${mat.issuedQty}, Returned: ${mat.returnedQty})`,
-              recordedBy: userId || null,
-              createdAt: prodDate,
-            },
+          pendingProdMovements.push({
+            rawMaterialItemId: item.id,
+            quantity: mat.netConsumedQty,
+            previousStock,
+            newStock,
+            reference: `Production batch #${productionNo} for ${product.name} (Issued: ${mat.issuedQty}, Returned: ${mat.returnedQty})`,
           });
         }
 
@@ -975,6 +1009,26 @@ export class ProductionService {
           },
         },
       });
+
+      // Record queued PRODUCTION_USE movements linked to the newly created productionOrder.id
+      for (const mov of pendingProdMovements) {
+        await tx.rawMaterialMovement.create({
+          data: {
+            rawMaterialItemId: mov.rawMaterialItemId,
+            movementType: MaterialMovementType.PRODUCTION_USE,
+            quantity: mov.quantity,
+            previousStock: mov.previousStock,
+            newStock: mov.newStock,
+            reference: mov.reference,
+            recordedBy: userId || null,
+            productionOrderId: productionOrder.id,
+            garmentName: product.name,
+            piecesCut: targetQuantity,
+            eventDate: prodDate,
+            createdAt: prodDate,
+          },
+        });
+      }
 
       // Immediately record the initial Cutting stage activity log
       let resolvedUserName = userName;
@@ -1202,7 +1256,17 @@ export class ProductionService {
         });
       }
 
-      // 3. Rollback old raw material usages stock
+      // 3. Remove prior PRODUCTION_USE movements for this batch (prevents double-deduction) and rollback old stock
+      await tx.rawMaterialMovement.deleteMany({
+        where: {
+          movementType: MaterialMovementType.PRODUCTION_USE,
+          OR: [
+            { productionOrderId: orderId },
+            { productionOrderId: null, reference: { contains: `#${existingOrder.productionNo}` } },
+          ],
+        },
+      });
+
       for (const oldUsage of existingOrder.materialUsages) {
         if (oldUsage.netConsumedQty > 0) {
           await tx.rawMaterialItem.update({
@@ -1231,14 +1295,15 @@ export class ProductionService {
           throw new HttpException(404, `Raw material (ID: ${mat.rawMaterialId}) not found or inactive`);
         }
 
-        if (item.currentStock < mat.netConsumedQty) {
+        if (round2(item.currentStock) < round2(mat.netConsumedQty)) {
           throw new HttpException(
             400,
-            `Insufficient stock for "${item.name}". Available: ${item.currentStock} ${item.unit}, Net required: ${mat.netConsumedQty} ${item.unit}`
+            `Insufficient stock for "${item.name}". Available: ${formatQty2(item.currentStock)} ${item.unit}, Net required: ${formatQty2(mat.netConsumedQty)} ${item.unit}`
           );
         }
 
-        const newStock = Math.max(0, item.currentStock - mat.netConsumedQty);
+        const prevStock = Math.max(0, round2(item.currentStock));
+        const newStock = Math.max(0, round2(prevStock - mat.netConsumedQty));
         await tx.rawMaterialItem.update({
           where: { id: item.id },
           data: { currentStock: newStock },
@@ -1253,10 +1318,14 @@ export class ProductionService {
               rawMaterialItemId: item.id,
               movementType: MaterialMovementType.PRODUCTION_USE,
               quantity: mat.netConsumedQty,
-              previousStock: item.currentStock + mat.netConsumedQty,
+              previousStock: prevStock,
               newStock: newStock,
               reference: `Updated Production batch #${existingOrder.productionNo} for ${product.name} (Issued: ${mat.issuedQty}, Returned: ${mat.returnedQty}, ${mat.piecesCount} Rolls/Pcs)`,
               recordedBy: userId || null,
+              productionOrderId: orderId,
+              garmentName: product.name,
+              piecesCut: targetQuantity,
+              eventDate: prodDate,
               createdAt: prodDate,
             },
           });
@@ -2530,14 +2599,15 @@ export class ProductionService {
           : quantityCut;
 
         if (qtyToDeductFromWarehouse > 0) {
-          if (rawItem.currentStock < qtyToDeductFromWarehouse) {
+          if (round2(rawItem.currentStock) < round2(qtyToDeductFromWarehouse)) {
             throw new HttpException(
               400,
-              `Insufficient warehouse stock for "${rawItem.name}". Available: ${rawItem.currentStock} ${rawItem.unit}, Required: ${qtyToDeductFromWarehouse} ${rawItem.unit}`
+              `Insufficient warehouse stock for "${rawItem.name}". Available: ${formatQty2(rawItem.currentStock)} ${rawItem.unit}, Required: ${formatQty2(qtyToDeductFromWarehouse)} ${rawItem.unit}`
             );
           }
 
-          const newStock = Math.max(0, rawItem.currentStock - qtyToDeductFromWarehouse);
+          const previousStock = Math.max(0, round2(rawItem.currentStock));
+          const newStock = Math.max(0, round2(previousStock - qtyToDeductFromWarehouse));
           await tx.rawMaterialItem.update({
             where: { id: rawItem.id },
             data: { currentStock: newStock },
@@ -2548,10 +2618,13 @@ export class ProductionService {
               rawMaterialItemId: rawItem.id,
               movementType: MaterialMovementType.PRODUCTION_USE,
               quantity: qtyToDeductFromWarehouse,
-              previousStock: rawItem.currentStock,
+              previousStock,
               newStock,
               reference: `Material cut allocation for Batch #${order.productionNo} (${qtyToDeductFromWarehouse} ${rawItem.unit})`,
               recordedBy: userId || null,
+              productionOrderId: orderId,
+              piecesCut: order.cutQty || order.targetQuantity || 0,
+              eventDate: cutDate,
               createdAt: cutDate,
             },
           });
@@ -2677,14 +2750,14 @@ export class ProductionService {
 
       if (diff > 0) {
         // Cut quantity increased by diff -> deduct additional fabric from stock
-        if (rawItem.currentStock < diff) {
+        if (round2(rawItem.currentStock) < round2(diff)) {
           throw new HttpException(
             400,
-            `Insufficient raw material stock for "${rawItem.name}". Available: ${rawItem.currentStock} ${rawItem.unit}, Additional needed: ${diff} ${rawItem.unit}`
+            `Insufficient raw material stock for "${rawItem.name}". Available: ${formatQty2(rawItem.currentStock)} ${rawItem.unit}, Additional needed: ${formatQty2(diff)} ${rawItem.unit}`
           );
         }
 
-        const newStock = Math.max(0, rawItem.currentStock - diff);
+        const newStock = Math.max(0, round2(rawItem.currentStock - diff));
         await tx.rawMaterialItem.update({
           where: { id: rawItem.id },
           data: { currentStock: newStock },
@@ -3285,10 +3358,10 @@ export class ProductionService {
         if (!item || !item.isActive) {
           throw new HttpException(404, `Raw material #${mat.rawMaterialId} not found or inactive`);
         }
-        if (item.currentStock < mat.issuedQty) {
+        if (round2(item.currentStock) < round2(mat.issuedQty)) {
           throw new HttpException(
             400,
-            `Insufficient stock for "${item.name}". Available: ${item.currentStock} ${item.unit}, Required: ${mat.issuedQty} ${item.unit}`
+            `Insufficient stock for "${item.name}". Available: ${formatQty2(item.currentStock)} ${item.unit}, Required: ${formatQty2(mat.issuedQty)} ${item.unit}`
           );
         }
       }
@@ -3296,22 +3369,28 @@ export class ProductionService {
       // Deduct warehouse stock and record movement
       for (const mat of sanitizedMaterials) {
         const item = rmMap.get(mat.rawMaterialId)!;
-        const newStock = Math.max(0, item.currentStock - mat.issuedQty);
+        const previousStock = Math.max(0, round2(item.currentStock));
+        const newStock = Math.max(0, round2(previousStock - mat.issuedQty));
         await tx.rawMaterialItem.update({
           where: { id: item.id },
           data: { currentStock: newStock },
         });
+        item.currentStock = newStock;
 
+        const now = new Date();
         await tx.rawMaterialMovement.create({
           data: {
             rawMaterialItemId: item.id,
             movementType: MaterialMovementType.PRODUCTION_USE,
             quantity: mat.issuedQty,
-            previousStock: item.currentStock,
+            previousStock,
             newStock,
             reference: `Appended fabric to Batch #${order.productionNo} (${mat.issuedQty} ${item.unit})`,
             recordedBy: userId || null,
-            createdAt: new Date(),
+            productionOrderId: orderId,
+            piecesCut: order.cutQty || order.targetQuantity || 0,
+            eventDate: now,
+            createdAt: now,
           },
         });
 
