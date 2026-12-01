@@ -460,14 +460,22 @@ export class RawMaterialMovementService {
       return true;
     });
 
-    // Compute range KPI summary: strictly separate STOCK_IN purchases from AUDIT_ADJUST & SCRAP_RETURN
+    // Compute range KPI summary:
+    // - totalIn: strictly STOCK_IN supplier GRN purchases
+    // - openingAdjustIn: positive AUDIT_ADJUST that is Opening Stock / manual addition (NOT a rollback)
+    // - cutRollbackAdjustIn: positive AUDIT_ADJUST that reverses/rolls back a production cut
+    // - returnedFromCutting: totalScrapReturned + cutRollbackAdjustIn
+    // - grossOut: PRODUCTION_USE + DAMAGE_WASTE + abs(negative AUDIT_ADJUST)
+    // - totalOut (Net Used in Cutting): max(0, grossOut - returnedFromCutting)
     let totalIn = 0;
-    let totalAdjustmentsIn = 0;
+    let openingAdjustIn = 0;
+    let cutRollbackAdjustIn = 0;
     let totalAdjustmentsOut = 0;
-    let totalOut = 0;
+    let rawProdAndWasteOut = 0;
     let totalScrapReturned = 0;
     let totalPiecesCut = 0;
     const seenPieceBatchKeys = new Set<string>();
+    const rollbackPattern = /rollback|deleted\s+production|return|reversal/i;
 
     for (const m of filtered) {
       const q = Number(m.quantity) || 0;
@@ -475,7 +483,11 @@ export class RawMaterialMovementService {
         totalIn += q;
       } else if (m.movementType === MaterialMovementType.AUDIT_ADJUST) {
         if (q >= 0) {
-          totalAdjustmentsIn += q;
+          if (rollbackPattern.test(m.reference || '')) {
+            cutRollbackAdjustIn += q;
+          } else {
+            openingAdjustIn += q;
+          }
         } else {
           totalAdjustmentsOut += Math.abs(q);
         }
@@ -485,7 +497,7 @@ export class RawMaterialMovementService {
         m.movementType === MaterialMovementType.PRODUCTION_USE ||
         m.movementType === MaterialMovementType.DAMAGE_WASTE
       ) {
-        totalOut += q;
+        rawProdAndWasteOut += q;
       }
 
       if (m.movementType === MaterialMovementType.PRODUCTION_USE && m.piecesCut) {
@@ -501,7 +513,11 @@ export class RawMaterialMovementService {
       }
     }
 
-    const totalOutWithAdj = round2(totalOut + totalAdjustmentsOut);
+    const grossOut = round2(rawProdAndWasteOut + totalAdjustmentsOut);
+    const returnedFromCutting = round2(totalScrapReturned + cutRollbackAdjustIn);
+    const netOut = round2(Math.max(0, grossOut - returnedFromCutting));
+    const roundedIn = round2(totalIn);
+    const roundedOpeningAdjIn = round2(openingAdjustIn);
     const actualBalance = round2(computedCurrentStock);
     const availableStock = Math.max(0, actualBalance);
     const deficitQty = actualBalance < 0 ? round2(Math.abs(actualBalance)) : 0;
@@ -509,14 +525,18 @@ export class RawMaterialMovementService {
     return {
       movements: filtered,
       summary: {
-        totalIn: round2(totalIn),
-        totalPurchasedIn: round2(totalIn),
-        totalAdjustmentsIn: round2(totalAdjustmentsIn),
+        totalIn: roundedIn,
+        totalPurchasedIn: roundedIn,
+        openingAdjustIn: roundedOpeningAdjIn,
+        cutRollbackAdjustIn: round2(cutRollbackAdjustIn),
+        totalAdjustmentsIn: round2(openingAdjustIn + cutRollbackAdjustIn),
         totalAdjustmentsOut: round2(totalAdjustmentsOut),
-        totalOut: totalOutWithAdj,
+        grossOut,
+        returnedFromCutting,
+        totalOut: netOut,
         totalScrapReturned: round2(totalScrapReturned),
         totalPiecesCut,
-        netChange: round2(totalIn + totalAdjustmentsIn + totalScrapReturned - totalOutWithAdj),
+        netChange: round2(roundedIn + roundedOpeningAdjIn - netOut),
         actualBalance,
         availableStock,
         deficitQty,
