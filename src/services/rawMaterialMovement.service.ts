@@ -460,9 +460,10 @@ export class RawMaterialMovementService {
       return true;
     });
 
-    // Compute range KPI summary (deduplicating piecesCut by productionOrderId / referenceCode)
+    // Compute range KPI summary: strictly separate STOCK_IN purchases from AUDIT_ADJUST & SCRAP_RETURN
     let totalIn = 0;
     let totalAdjustmentsIn = 0;
+    let totalAdjustmentsOut = 0;
     let totalOut = 0;
     let totalScrapReturned = 0;
     let totalPiecesCut = 0;
@@ -473,7 +474,11 @@ export class RawMaterialMovementService {
       if (m.movementType === MaterialMovementType.STOCK_IN) {
         totalIn += q;
       } else if (m.movementType === MaterialMovementType.AUDIT_ADJUST) {
-        totalAdjustmentsIn += q;
+        if (q >= 0) {
+          totalAdjustmentsIn += q;
+        } else {
+          totalAdjustmentsOut += Math.abs(q);
+        }
       } else if (m.movementType === MaterialMovementType.SCRAP_RETURN) {
         totalScrapReturned += q;
       } else if (
@@ -496,6 +501,7 @@ export class RawMaterialMovementService {
       }
     }
 
+    const totalOutWithAdj = round2(totalOut + totalAdjustmentsOut);
     const actualBalance = round2(computedCurrentStock);
     const availableStock = Math.max(0, actualBalance);
     const deficitQty = actualBalance < 0 ? round2(Math.abs(actualBalance)) : 0;
@@ -504,11 +510,13 @@ export class RawMaterialMovementService {
       movements: filtered,
       summary: {
         totalIn: round2(totalIn),
+        totalPurchasedIn: round2(totalIn),
         totalAdjustmentsIn: round2(totalAdjustmentsIn),
-        totalOut: round2(totalOut),
+        totalAdjustmentsOut: round2(totalAdjustmentsOut),
+        totalOut: totalOutWithAdj,
         totalScrapReturned: round2(totalScrapReturned),
         totalPiecesCut,
-        netChange: round2(totalIn + totalAdjustmentsIn + totalScrapReturned - totalOut),
+        netChange: round2(totalIn + totalAdjustmentsIn + totalScrapReturned - totalOutWithAdj),
         actualBalance,
         availableStock,
         deficitQty,
