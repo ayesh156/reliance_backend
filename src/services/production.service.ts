@@ -222,6 +222,9 @@ export interface ProductionMaterialInput {
 
 export interface CreateProductionPayload {
   productionNo?: string;
+  idempotencyKey?: string;
+  operatorName?: string;
+  loggedByRole?: string;
   productId?: number;
   variantId?: number | null;
   targetQuantity?: number;
@@ -275,6 +278,8 @@ export interface ReturnMaterialsPayload {
 
 export interface CreateCutBatchPayload {
   productionNo?: string;
+  idempotencyKey?: string;
+  operatorName?: string;
   productId?: number;
   variantId?: number | null;
   targetQuantity?: number;
@@ -291,6 +296,21 @@ export interface CreateCutBatchPayload {
 }
 
 export class ProductionService {
+  /**
+   * Returns true if the supplied operator/role label is a generic system/role fallback
+   * rather than a specific named cutting operator (e.g. "Ravindra").
+   */
+  private isGenericOperatorLabel(label?: string | null): boolean {
+    const normalized = (label || '').trim().toUpperCase();
+    return (
+      !normalized ||
+      normalized === 'ADMIN' ||
+      normalized === 'STAFF' ||
+      normalized === 'CUTTING MASTER' ||
+      normalized === 'SYSTEM' ||
+      normalized === 'USER'
+    );
+  }
   /**
    * Public helper to get next available sequential batch code
    */
@@ -330,9 +350,36 @@ export class ProductionService {
   /**
    * Stage 1: Create Material Cut Batch (POST /api/production/cut-batch)
    * Starts a new production batch (status: "CUTTING", completedQty: 0, isStockSynced: false).
-   * Validates raw materials against currentStock, deducts stock, creates usages, initial cutLogs, and movements.
+   * Enforces idempotencyKey and duplicate productionNo guards before any stock deduction.
    */
   async createMaterialCutBatch(payload: CreateCutBatchPayload, userId?: number, userRole?: string, userName?: string) {
+    const idempotencyKey = payload.idempotencyKey?.trim() || undefined;
+    if (idempotencyKey) {
+      // Non-blocking indexed lookup (avoids unique constraint warnings during prisma db push)
+      const existingByKey = await prisma.productionOrder.findFirst({
+        where: { idempotencyKey },
+        select: { id: true },
+      });
+      if (existingByKey) {
+        const existingFull = await this.getByIdWithLogs(existingByKey.id);
+        return { ...(existingFull as any), __idempotentReplay: true };
+      }
+    }
+
+    const requestedProductionNo = payload.productionNo?.trim();
+    if (requestedProductionNo) {
+      const existingByNo = await prisma.productionOrder.findUnique({
+        where: { productionNo: requestedProductionNo },
+        select: { id: true, productionNo: true },
+      });
+      if (existingByNo) {
+        throw new HttpException(
+          409,
+          `Production batch #${existingByNo.productionNo} already exists. Duplicate submission blocked.`
+        );
+      }
+    }
+
     const materialsList = Array.isArray(payload.materials) ? payload.materials : [];
 
     // Decoupled payload: Extract target products directly from payload.targetProducts first
@@ -566,6 +613,7 @@ export class ProductionService {
       const productionOrder = await tx.productionOrder.create({
         data: {
           productionNo,
+          idempotencyKey: idempotencyKey || null,
           productId,
           variantId: targetVariantId,
           targetQuantity,
@@ -825,6 +873,33 @@ export class ProductionService {
    * 5. Saves the ProductionOrder & ProductionMaterialUsage lines.
    */
   async createProduction(payload: CreateProductionPayload, userId?: number, userRole?: string, userName?: string) {
+    const idempotencyKey = payload.idempotencyKey?.trim() || undefined;
+    if (idempotencyKey) {
+      // Non-blocking indexed lookup (avoids unique constraint warnings during prisma db push)
+      const existingByKey = await prisma.productionOrder.findFirst({
+        where: { idempotencyKey },
+        select: { id: true },
+      });
+      if (existingByKey) {
+        const existingFull = await this.getByIdWithLogs(existingByKey.id);
+        return { ...(existingFull as any), __idempotentReplay: true };
+      }
+    }
+
+    const requestedProductionNo = payload.productionNo?.trim();
+    if (requestedProductionNo) {
+      const existingByNo = await prisma.productionOrder.findUnique({
+        where: { productionNo: requestedProductionNo },
+        select: { id: true, productionNo: true },
+      });
+      if (existingByNo) {
+        throw new HttpException(
+          409,
+          `Production batch #${existingByNo.productionNo} already exists. Duplicate submission blocked.`
+        );
+      }
+    }
+
     const productId = Number(payload.productId);
     if (!productId || isNaN(productId)) {
       throw new HttpException(400, 'Valid product ID is required');
@@ -965,6 +1040,7 @@ export class ProductionService {
       const productionOrder = await tx.productionOrder.create({
         data: {
           productionNo,
+          idempotencyKey: idempotencyKey || null,
           productId,
           variantId: targetVariantId,
           targetQuantity,
@@ -1256,22 +1332,34 @@ export class ProductionService {
         });
       }
 
-      // 3. Remove prior PRODUCTION_USE movements for this batch (prevents double-deduction) and rollback old stock
-      await tx.rawMaterialMovement.deleteMany({
+      // 3. Remove ALL prior PRODUCTION_USE movements for this batch (case-insensitive productionNo match
+      //    even when '#' is omitted in legacy references) and cleanly roll back old stock using round2.
+      const orderNoUpper = existingOrder.productionNo.trim().toUpperCase();
+      const candidateProdMovs = await tx.rawMaterialMovement.findMany({
         where: {
           movementType: MaterialMovementType.PRODUCTION_USE,
           OR: [
             { productionOrderId: orderId },
-            { productionOrderId: null, reference: { contains: `#${existingOrder.productionNo}` } },
+            { productionOrderId: null },
           ],
         },
+        select: { id: true, productionOrderId: true, reference: true },
       });
+      const prodMovIdsToDelete = candidateProdMovs
+        .filter((m) => m.productionOrderId === orderId || (m.reference || '').toUpperCase().includes(orderNoUpper))
+        .map((m) => m.id);
+      if (prodMovIdsToDelete.length > 0) {
+        await tx.rawMaterialMovement.deleteMany({
+          where: { id: { in: prodMovIdsToDelete } },
+        });
+      }
 
       for (const oldUsage of existingOrder.materialUsages) {
-        if (oldUsage.netConsumedQty > 0) {
+        const rollbackQty = round2(oldUsage.netConsumedQty);
+        if (rollbackQty > 0) {
           await tx.rawMaterialItem.update({
             where: { id: oldUsage.rawMaterialId },
-            data: { currentStock: { increment: oldUsage.netConsumedQty } },
+            data: { currentStock: { increment: rollbackQty } },
           });
         }
       }
@@ -1436,10 +1524,33 @@ export class ProductionService {
         },
       });
 
-      // Synchronize timeline activity log
-      const initialCutLog = await tx.batchActivityLog.findFirst({
-        where: { productionOrderId: orderId, stage: 'CUTTING', action: 'INITIAL_CUT' },
+      // Synchronize timeline activity log in place: update primary INITIAL_CUT row,
+      // preserve named cutting operator (e.g. "Ravindra") unless explicitly overridden,
+      // and delete any duplicate INITIAL_CUT / CUTTING rows so Warehouse Fabric -> Cutting Floor never duplicates.
+      const existingInitialCutLogs = await tx.batchActivityLog.findMany({
+        where: {
+          productionOrderId: orderId,
+          stage: 'CUTTING',
+          action: { in: ['INITIAL_CUT', 'CUTTING'] },
+        },
+        orderBy: { id: 'asc' },
       });
+
+      const primaryCutLog =
+        existingInitialCutLogs.find(
+          (l) => l.action === 'INITIAL_CUT' && !this.isGenericOperatorLabel(l.userName)
+        ) ||
+        existingInitialCutLogs.find((l) => !this.isGenericOperatorLabel(l.userName)) ||
+        existingInitialCutLogs.find((l) => l.action === 'INITIAL_CUT') ||
+        existingInitialCutLogs[0];
+
+      const explicitOperator = (payload.operatorName || payload.loggedByRole || '').trim();
+      const preservedUserName =
+        explicitOperator && !this.isGenericOperatorLabel(explicitOperator)
+          ? explicitOperator
+          : primaryCutLog && !this.isGenericOperatorLabel(primaryCutLog.userName)
+            ? primaryCutLog.userName!
+            : primaryCutLog?.userName || userName || userRole || 'Cutting Master';
 
       const matSummary = sanitizedMaterials
         .map((m) => {
@@ -1454,30 +1565,40 @@ export class ProductionService {
 
       const notesSummary = `Cut ${matSummary} for target products: ${prodSummary}${payload.notes?.trim() ? ` — Notes: ${payload.notes.trim()}` : ''}`;
 
-      if (initialCutLog) {
+      if (primaryCutLog) {
         await tx.batchActivityLog.update({
-          where: { id: initialCutLog.id },
+          where: { id: primaryCutLog.id },
           data: {
+            action: 'INITIAL_CUT',
             timestamp: prodDate,
             quantity: targetQuantity,
             notes: notesSummary,
+            userName: preservedUserName,
+          },
+        });
+
+        const duplicateLogIds = existingInitialCutLogs
+          .filter((l) => l.id !== primaryCutLog.id)
+          .map((l) => l.id);
+        if (duplicateLogIds.length > 0) {
+          await tx.batchActivityLog.deleteMany({
+            where: { id: { in: duplicateLogIds } },
+          });
+        }
+      } else {
+        await tx.batchActivityLog.create({
+          data: {
+            productionOrderId: orderId,
+            stage: 'CUTTING',
+            action: 'INITIAL_CUT',
+            notes: notesSummary,
+            timestamp: prodDate,
+            userId: userId || null,
+            userName: preservedUserName,
+            quantity: targetQuantity,
           },
         });
       }
-
-      // Automatically insert a new BatchActivityLog for CUTTING using the specified Date & Time
-      await tx.batchActivityLog.create({
-        data: {
-          productionOrderId: orderId,
-          stage: 'CUTTING',
-          action: 'CUTTING',
-          notes: notesSummary,
-          timestamp: prodDate,
-          userId: userId || null,
-          userName: userName || userRole || 'Cutting Master',
-          quantity: targetQuantity,
-        },
-      });
 
       return this.getByIdWithLogs(updatedOrder.id, tx);
     });

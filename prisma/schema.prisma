@@ -679,6 +679,7 @@ model SupplierPayment {
 model ProductionOrder {
   id              Int                       @id @default(autoincrement())
   productionNo    String                    @unique @map("production_no")
+  idempotencyKey  String?                   @map("idempotency_key")
   productId       Int                       @map("product_id")
   product         Product                   @relation(fields: [productId], references: [id], onDelete: Cascade)
   variantId       Int?                      @map("variant_id")
@@ -715,6 +716,7 @@ model ProductionOrder {
   @@index([variantId])
   @@index([productionDate])
   @@index([productionNo])
+  @@index([idempotencyKey])
   @@index([isStockSynced])
   @@map("production_orders")
 }

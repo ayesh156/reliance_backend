@@ -916,15 +916,51 @@ export class RawMaterialMovementService {
       const handledMovementIds = new Set<number>();
       const activeUsageOrderIds = new Set<number>();
 
-      // 2a. Enforce strictly 1 authoritative PRODUCTION_USE row per active ProductionMaterialUsage
+      // Group active non-cancelled usages by productionOrderId so we strictly enforce
+      // 1 authoritative PRODUCTION_USE row per (productionOrderId, rawMaterialItemId).
+      const authoritativeOrderMap = new Map<
+        number,
+        {
+          order: NonNullable<(typeof usages)[number]['productionOrder']>;
+          totalIssuedQty: number;
+          totalReturnedQty: number;
+        }
+      >();
+
       for (const usage of usages) {
         const order = usage.productionOrder;
         if (!order || order.status === 'CANCELLED') continue;
 
-        const usedQty = Number(usage.issuedQty || usage.netConsumedQty || 0);
+        const issued = round2(Number(usage.issuedQty || usage.netConsumedQty || 0));
+        const returned = round2(Number(usage.returnedQty || 0));
+        if (issued <= 0 && returned <= 0) continue;
+
+        const existingEntry = authoritativeOrderMap.get(order.id);
+        if (existingEntry) {
+          existingEntry.totalIssuedQty = round2(existingEntry.totalIssuedQty + issued);
+          existingEntry.totalReturnedQty = round2(existingEntry.totalReturnedQty + returned);
+        } else {
+          authoritativeOrderMap.set(order.id, {
+            order,
+            totalIssuedQty: issued,
+            totalReturnedQty: returned,
+          });
+        }
+      }
+
+      const isGenericOperatorLabel = (label?: string | null): boolean => {
+        const norm = (label || '').trim().toUpperCase();
+        return !norm || norm === 'ADMIN' || norm === 'STAFF' || norm === 'CUTTING MASTER' || norm === 'SYSTEM' || norm === 'USER';
+      };
+
+      // 2a. Enforce strictly 1 authoritative PRODUCTION_USE row per active ProductionOrder
+      //     and clean up duplicate INITIAL_CUT / CUTTING BatchActivityLog entries (preserving named operators like "Ravindra").
+      for (const [orderId, entry] of authoritativeOrderMap.entries()) {
+        const { order, totalIssuedQty, totalReturnedQty } = entry;
+        const usedQty = round2(totalIssuedQty);
         if (usedQty <= 0) continue;
 
-        activeUsageOrderIds.add(order.id);
+        activeUsageOrderIds.add(orderId);
 
         const tpList = parseTargetProducts(order.targetProducts);
         const tpNames = Array.from(new Set(tpList.map((t: any) => t?.productName).filter(Boolean)));
@@ -935,13 +971,14 @@ export class RawMaterialMovementService {
         const matchingRows = prodMovements.filter((m) => {
           if (handledMovementIds.has(m.id)) return false;
           const resolved = movResolvedOrder.get(m.id);
-          return resolved?.id === order.id;
+          return resolved?.id === orderId;
         });
 
         if (matchingRows.length > 0) {
-          // Prefer existing row whose quantity already matches usedQty, otherwise keep first
+          // Prefer existing row whose quantity already matches usedQty, otherwise keep first;
+          // delete ALL other stale pre-edit rows regardless of differing quantities (e.g. -580 vs -560).
           const keeper =
-            matchingRows.find((m) => Math.abs(Number(m.quantity) - usedQty) < 0.01) || matchingRows[0];
+            matchingRows.find((m) => Math.abs(round2(m.quantity) - usedQty) < 0.01) || matchingRows[0];
           for (const m of matchingRows) {
             handledMovementIds.add(m.id);
             if (m.id !== keeper.id) {
@@ -953,7 +990,7 @@ export class RawMaterialMovementService {
             where: { id: keeper.id },
             data: {
               quantity: usedQty,
-              productionOrderId: order.id,
+              productionOrderId: orderId,
               garmentName,
               piecesCut,
               reference: `Cutting log for Batch #${order.productionNo} (${garmentName} - ${usedQty} ${item.unit})`,
@@ -970,7 +1007,7 @@ export class RawMaterialMovementService {
               previousStock: 0,
               newStock: 0,
               reference: `Cutting log for Batch #${order.productionNo} (${garmentName} - ${usedQty} ${item.unit})`,
-              productionOrderId: order.id,
+              productionOrderId: orderId,
               garmentName,
               piecesCut,
               eventDate: order.productionDate,
@@ -980,12 +1017,43 @@ export class RawMaterialMovementService {
           insertedCutsCount++;
         }
 
-        // Verify SCRAP_RETURN exists if returnedQty > 0
-        const returnedQty = Number(usage.returnedQty || 0);
+        // Deduplicate INITIAL_CUT / CUTTING BatchActivityLog entries for this batch,
+        // keeping the entry with a named cutting operator (e.g. "Ravindra") over generic "Staff"/"ADMIN".
+        const batchCutLogs = await tx.batchActivityLog.findMany({
+          where: {
+            productionOrderId: orderId,
+            stage: 'CUTTING',
+            action: { in: ['INITIAL_CUT', 'CUTTING'] },
+          },
+          orderBy: { id: 'asc' },
+        });
+        if (batchCutLogs.length > 1) {
+          const keeperLog =
+            batchCutLogs.find((l) => l.action === 'INITIAL_CUT' && !isGenericOperatorLabel(l.userName)) ||
+            batchCutLogs.find((l) => !isGenericOperatorLabel(l.userName)) ||
+            batchCutLogs.find((l) => l.action === 'INITIAL_CUT') ||
+            batchCutLogs[0];
+
+          if (keeperLog.action !== 'INITIAL_CUT') {
+            await tx.batchActivityLog.update({
+              where: { id: keeperLog.id },
+              data: { action: 'INITIAL_CUT' },
+            });
+          }
+          const dupCutLogIds = batchCutLogs.filter((l) => l.id !== keeperLog.id).map((l) => l.id);
+          if (dupCutLogIds.length > 0) {
+            await tx.batchActivityLog.deleteMany({
+              where: { id: { in: dupCutLogIds } },
+            });
+          }
+        }
+
+        // Verify SCRAP_RETURN exists if totalReturnedQty > 0
+        const returnedQty = round2(totalReturnedQty);
         if (returnedQty > 0) {
           const hasScrap = scrapMovements.some(
             (s) =>
-              s.productionOrderId === order.id ||
+              s.productionOrderId === orderId ||
               (s.reference || '').toUpperCase().includes(order.productionNo.trim().toUpperCase())
           );
           if (!hasScrap) {
@@ -997,7 +1065,7 @@ export class RawMaterialMovementService {
                 previousStock: 0,
                 newStock: 0,
                 reference: `Scrap return for Batch #${order.productionNo} (${garmentName})`,
-                productionOrderId: order.id,
+                productionOrderId: orderId,
                 garmentName,
                 eventDate: order.productionDate,
                 createdAt: order.productionDate,
@@ -1007,13 +1075,16 @@ export class RawMaterialMovementService {
         }
       }
 
-      // 2b. Handle remaining PRODUCTION_USE movements (cancelled orders or legacy orphans)
+      // 2b. Handle remaining PRODUCTION_USE movements:
+      //     - If a movement resolves to ANY existing ProductionOrder (either CANCELLED, already handled in 2a,
+      //       or an active order whose material was swapped to a DIFFERENT fabric so it has zero usage for itemId),
+      //       delete it so cross-material stale pre-edit deductions (e.g. Order #55 switched from RM-12 to RM-3) never survive.
       const orphanSeenKeys = new Map<string, number>();
       for (const mov of prodMovements) {
         if (handledMovementIds.has(mov.id)) continue;
 
         const resolved = movResolvedOrder.get(mov.id);
-        if (resolved && (resolved.status === 'CANCELLED' || activeUsageOrderIds.has(resolved.id))) {
+        if (resolved) {
           duplicateIdsToDelete.push(mov.id);
           continue;
         }

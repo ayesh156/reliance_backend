@@ -18,11 +18,20 @@ export class ProductionController {
       const userId = user?.userId || user?.id;
       const userRole = user?.role;
       const userName = user?.name;
-      const order = await productionService.createMaterialCutBatch({
+      const idempotencyKey =
+        (req.headers['x-idempotency-key'] as string | undefined)?.trim() ||
+        (typeof req.body?.idempotencyKey === 'string' ? req.body.idempotencyKey.trim() : undefined) ||
+        undefined;
+      const result: any = await productionService.createMaterialCutBatch({
         ...req.body,
         ...parsedBatch.data,
+        idempotencyKey,
       }, userId, userRole, userName);
-      return sendSuccess(res, order, 201);
+      if (result?.__idempotentReplay) {
+        const { __idempotentReplay, ...existingOrder } = result;
+        return sendSuccess(res, existingOrder, 200);
+      }
+      return sendSuccess(res, result, 201);
     } catch (err) {
       next(err);
     }
@@ -38,8 +47,21 @@ export class ProductionController {
       const userId = user?.userId || user?.id;
       const userRole = user?.role;
       const userName = user?.name;
-      const order = await productionService.createProduction(req.body, userId, userRole, userName);
-      return sendSuccess(res, order, 201);
+      const idempotencyKey =
+        (req.headers['x-idempotency-key'] as string | undefined)?.trim() ||
+        (typeof req.body?.idempotencyKey === 'string' ? req.body.idempotencyKey.trim() : undefined) ||
+        undefined;
+      const result: any = await productionService.createProduction(
+        { ...req.body, idempotencyKey },
+        userId,
+        userRole,
+        userName
+      );
+      if (result?.__idempotentReplay) {
+        const { __idempotentReplay, ...existingOrder } = result;
+        return sendSuccess(res, existingOrder, 200);
+      }
+      return sendSuccess(res, result, 201);
     } catch (err) {
       next(err);
     }

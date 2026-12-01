@@ -11,3 +11,6 @@ public/uploads/**/*
 
 # Always track .gitkeep files so empty folder structures are pushed to GitHub
 !public/uploads/**/.gitkeep
+
+# Database cleanup backup snapshots
+backups/
