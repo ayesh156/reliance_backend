@@ -1,4 +1,5 @@
 import { prisma } from '../lib/prisma.ts';
+import { RawMaterialMovementService } from './rawMaterialMovement.service.ts';
 import { HttpException } from '../middleware/error.middleware.ts';
 import { parseOrderStructuredNotes } from './order.service.ts';
 import { PaymentService } from './payment.service.ts';
@@ -982,6 +983,8 @@ export class ReportService {
       orderBy: { name: 'asc' },
     });
 
+    const syncedBalances = await RawMaterialMovementService.syncMaterialBalancesBatch(materials);
+
     // Fetch movements, MaterialLogs, cutLogs, and usages within the date filter
     const [movements, materialLogs, cutLogs, materialUsages] = await Promise.all([
       prisma.rawMaterialMovement.findMany({
@@ -1068,7 +1071,7 @@ export class ReportService {
     }
 
     const tableItems = materials.map((mat) => {
-      const rawStock = Number(mat.currentStock || 0);
+      const rawStock = syncedBalances.get(mat.id) ?? Number(mat.currentStock || 0);
       const availableStock = Math.max(0, rawStock);
       const deficitQty = rawStock < 0 ? Math.round(Math.abs(rawStock) * 100) / 100 : 0;
       const unitCost = Number(mat.unitCostAverage || 0);

@@ -333,6 +333,20 @@ export class RawMaterialMovementService {
     const computedCurrentStock =
       mergedMovements.length > 0 ? runningBalance : round2(Number(item.currentStock) || 0);
 
+    // Auto-sync RawMaterialItem.currentStock in DB whenever ledger balance diverges
+    let stockSynced = false;
+    if (Math.abs(round2(item.currentStock) - computedCurrentStock) >= 0.01) {
+      try {
+        await prisma.rawMaterialItem.update({
+          where: { id: itemId },
+          data: { currentStock: computedCurrentStock },
+        });
+        stockSynced = true;
+      } catch {
+        // Non-blocking: response still returns authoritative computedCurrentStock
+      }
+    }
+
     // Sort DESC for display (newest first)
     mergedMovements.sort((a, b) => {
       const ta = new Date(a.eventDate || a.createdAt).getTime();
@@ -505,7 +519,189 @@ export class RawMaterialMovementService {
         ...item,
         currentStock: actualBalance,
       },
+      stockSynced,
     };
+  }
+
+  /**
+   * Fast, batched Single-Source-of-Truth balance synchronizer for multiple materials.
+   * Loads movements and GRN line items in 2 queries, synthesizes any missing STOCK_INs,
+   * computes the exact chronological balance identical to getMaterialMovements,
+   * and persists any drifted RawMaterialItem.currentStock values back to MySQL.
+   */
+  static async syncMaterialBalancesBatch(
+    items: Array<{ id: number; currentStock: number }>
+  ): Promise<Map<number, number>> {
+    const resultMap = new Map<number, number>();
+    if (!items || items.length === 0) return resultMap;
+
+    const itemIds = items.map((i) => Number(i.id));
+    const [allMovements, allGrnItems] = await Promise.all([
+      prisma.rawMaterialMovement.findMany({
+        where: { rawMaterialItemId: { in: itemIds } },
+        orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+      }),
+      prisma.buyRawMaterialItem.findMany({
+        where: { rawMaterialItemId: { in: itemIds } },
+        include: {
+          buyRawMaterial: {
+            include: { shop: { select: { name: true } } },
+          },
+        },
+        orderBy: { id: 'asc' },
+      }),
+    ]);
+
+    const movsByItem = new Map<number, typeof allMovements>();
+    for (const m of allMovements) {
+      const list = movsByItem.get(m.rawMaterialItemId) || [];
+      list.push(m);
+      movsByItem.set(m.rawMaterialItemId, list);
+    }
+
+    const grnsByItem = new Map<number, typeof allGrnItems>();
+    for (const g of allGrnItems) {
+      const list = grnsByItem.get(g.rawMaterialItemId) || [];
+      list.push(g);
+      grnsByItem.set(g.rawMaterialItemId, list);
+    }
+
+    const typePriority: Record<string, number> = {
+      AUDIT_ADJUST: 0,
+      STOCK_IN: 1,
+      SCRAP_RETURN: 2,
+      PRODUCTION_USE: 3,
+      DAMAGE_WASTE: 4,
+    };
+
+    const dbStockUpdates: Array<Promise<any>> = [];
+
+    for (const item of items) {
+      const rawMovs = movsByItem.get(item.id) || [];
+      const grnItems = grnsByItem.get(item.id) || [];
+
+      const matchedStockInIds = new Set<number>();
+      const timeline: Array<{
+        id: number;
+        movementType: MaterialMovementType;
+        quantity: number;
+        previousStock: number;
+        eventDate: Date | null;
+        createdAt: Date;
+      }> = rawMovs.map((m) => ({
+        id: m.id,
+        movementType: m.movementType,
+        quantity: Number(m.quantity) || 0,
+        previousStock: Number(m.previousStock) || 0,
+        eventDate: m.eventDate,
+        createdAt: m.createdAt,
+      }));
+
+      for (const grnItem of grnItems) {
+        const po = grnItem.buyRawMaterial;
+        if (!po) continue;
+        const poNumber = po.invoiceNumber?.trim() || `PO-${po.id}`;
+        const shopName = po.shop?.name || 'Supplier';
+
+        const existingMatch = rawMovs.find((m) => {
+          if (m.movementType !== MaterialMovementType.STOCK_IN) return false;
+          if (matchedStockInIds.has(m.id)) return false;
+          if (
+            m.buyRawMaterialId &&
+            m.buyRawMaterialId === po.id &&
+            Math.abs(Number(m.quantity) - Number(grnItem.quantity)) < 0.05
+          ) {
+            return true;
+          }
+          if (
+            po.invoiceNumber &&
+            (m.reference || '').toUpperCase().includes(po.invoiceNumber.toUpperCase()) &&
+            Math.abs(Number(m.quantity) - Number(grnItem.quantity)) < 0.05
+          ) {
+            return true;
+          }
+          return false;
+        });
+
+        if (existingMatch) {
+          matchedStockInIds.add(existingMatch.id);
+        } else {
+          timeline.push({
+            id: -grnItem.id,
+            movementType: MaterialMovementType.STOCK_IN,
+            quantity: Number(grnItem.quantity) || 0,
+            previousStock: 0,
+            eventDate: po.purchaseDate,
+            createdAt: po.purchaseDate,
+          });
+
+          // Non-blocking backfill so subsequent reads find the persisted STOCK_IN row
+          dbStockUpdates.push(
+            prisma.rawMaterialMovement
+              .create({
+                data: {
+                  rawMaterialItemId: item.id,
+                  movementType: MaterialMovementType.STOCK_IN,
+                  quantity: Number(grnItem.quantity) || 0,
+                  previousStock: 0,
+                  newStock: 0,
+                  reference: `${poNumber} — ${shopName}`,
+                  buyRawMaterialId: po.id,
+                  garmentName: shopName,
+                  eventDate: po.purchaseDate,
+                  createdAt: po.purchaseDate,
+                },
+              })
+              .catch(() => {})
+          );
+        }
+      }
+
+      if (timeline.length === 0) {
+        resultMap.set(item.id, round2(item.currentStock));
+        continue;
+      }
+
+      timeline.sort((a, b) => {
+        const ta = new Date(a.eventDate || a.createdAt).getTime();
+        const tb = new Date(b.eventDate || b.createdAt).getTime();
+        if (ta !== tb) return ta - tb;
+        const pa = typePriority[a.movementType] ?? 5;
+        const pb = typePriority[b.movementType] ?? 5;
+        if (pa !== pb) return pa - pb;
+        return a.id - b.id;
+      });
+
+      let runningBalance = round2(timeline[0].previousStock);
+      for (const mov of timeline) {
+        const qty = Math.max(0, mov.quantity);
+        const isDeduction =
+          mov.movementType === MaterialMovementType.PRODUCTION_USE ||
+          mov.movementType === MaterialMovementType.DAMAGE_WASTE;
+        runningBalance = isDeduction
+          ? round2(runningBalance - qty)
+          : round2(runningBalance + qty);
+      }
+
+      resultMap.set(item.id, runningBalance);
+
+      if (Math.abs(round2(item.currentStock) - runningBalance) >= 0.01) {
+        dbStockUpdates.push(
+          prisma.rawMaterialItem
+            .update({
+              where: { id: item.id },
+              data: { currentStock: runningBalance },
+            })
+            .catch(() => {})
+        );
+      }
+    }
+
+    if (dbStockUpdates.length > 0) {
+      await Promise.all(dbStockUpdates);
+    }
+
+    return resultMap;
   }
 
   /**

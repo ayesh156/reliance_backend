@@ -2,6 +2,7 @@ import { Prisma, RawMaterialUnit, MaterialMovementType } from '@prisma/client';
 import { prisma } from '../lib/prisma.ts';
 import { HttpException } from '../middleware/error.middleware.ts';
 import { round2 } from '../utils/validators.ts';
+import { RawMaterialMovementService } from './rawMaterialMovement.service.ts';
 
 export interface CreateRawMaterialItemDTO {
   name: string;
@@ -64,9 +65,11 @@ export class RawMaterialItemService {
       },
     });
 
+    const syncedBalances = await RawMaterialMovementService.syncMaterialBalancesBatch(items);
+
     const normalized = items.map((item) => ({
       ...item,
-      currentStock: round2(item.currentStock),
+      currentStock: syncedBalances.get(item.id) ?? round2(item.currentStock),
       unitCostAverage: round2(item.unitCostAverage),
     }));
 
@@ -120,7 +123,13 @@ export class RawMaterialItemService {
       throw error;
     }
 
-    return item;
+    const syncedBalances = await RawMaterialMovementService.syncMaterialBalancesBatch([item]);
+
+    return {
+      ...item,
+      currentStock: syncedBalances.get(item.id) ?? round2(item.currentStock),
+      unitCostAverage: round2(item.unitCostAverage),
+    };
   }
 
   /**
