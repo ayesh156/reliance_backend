@@ -18,6 +18,9 @@ router.get('/batches/next-number', verifyToken, productionController.getNextBatc
 // Wash batches endpoint
 router.get('/wash/batches', verifyToken, productionController.getWashBatches);
 
+// Authoritative Daily Sewn Output Register endpoint
+router.get('/daily-sewn-logs', verifyToken, productionController.getDailySewnLogs);
+
 // Stage 1: Create new material cut batch (Starts WIP batch in CUTTING status)
 router.post(
   '/cut-batch',

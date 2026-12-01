@@ -1,5 +1,6 @@
 import { prisma } from '../lib/prisma.ts';
 import { RawMaterialMovementService } from './rawMaterialMovement.service.ts';
+import productionService from './production.service.ts';
 import { HttpException } from '../middleware/error.middleware.ts';
 import { parseOrderStructuredNotes } from './order.service.ts';
 import { PaymentService } from './payment.service.ts';
@@ -1159,6 +1160,7 @@ export class ReportService {
       periodWashLogs,
       periodGarmentFinishLogs,
       periodFinishingLogs,
+      dailySewnReport,
     ] = await Promise.all([
       // Total Cut: MaterialCutLog within range
       prisma.materialCutLog.findMany({
@@ -1229,6 +1231,7 @@ export class ReportService {
           },
         },
       }),
+      productionService.getDailySewnLogReport({ startDate, endDate }),
     ]);
 
     const formatColomboDateAndTime = (dt: Date | string) => {
@@ -1884,6 +1887,9 @@ export class ReportService {
     const effectiveTotalPackedQty = isFinishingStage || isAllStages ? totalPackedQty : 0;
     const effectiveTotalBatches = isFinishingStage ? finishingRecordCount : totalBatches;
 
+    const normalizedStageUpper = (stageFilter || '').trim().toUpperCase();
+    const isSewnStage = normalizedStageUpper === 'SEWING_SEWN';
+
     return {
       module: 'production',
       stageFilter: stageFilter || 'ALL STAGES',
@@ -1896,6 +1902,8 @@ export class ReportService {
         recordCount: finishingRecordCount,
       },
       finishingItems,
+      sewnLogSummary: dailySewnReport.summary,
+      sewnLogItems: dailySewnReport.items,
       summary: {
         totalBatches: effectiveTotalBatches,
         targetQuantity,
@@ -1925,7 +1933,11 @@ export class ReportService {
         currentWip: finalInSewingWip,
         dailyTrends,
       },
-      tableItems: isFinishingStage ? finishingItems : filteredTableItems,
+      tableItems: isFinishingStage
+        ? finishingItems
+        : isSewnStage
+          ? dailySewnReport.items
+          : filteredTableItems,
     };
   }
 

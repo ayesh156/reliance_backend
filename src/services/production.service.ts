@@ -4959,6 +4959,228 @@ export class ProductionService {
       return this.getByIdWithLogs(order.id, tx);
     });
   }
+
+  /**
+   * Authoritative Daily Sewn Output Report (Factory Sewing Register).
+   * Queries individual `LOG_SEWN` / `SEWN` entries in `batch_activity_logs` within strict
+   * Asia/Colombo (+05:30) day boundaries, regardless of the batch's current downstream status
+   * (WASHING, FINISHING, COMPLETED, IN STOCK), and computes per-day totals and running cumulative output.
+   */
+  async getDailySewnLogReport(filters: {
+    startDate?: string | Date;
+    endDate?: string | Date;
+    productId?: number;
+    search?: string;
+  } = {}) {
+    const toColomboYMD = (dt: Date): string =>
+      new Intl.DateTimeFormat('en-CA', {
+        timeZone: 'Asia/Colombo',
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+      }).format(dt);
+
+    const formatColomboDateTime = (dt: Date): string => {
+      const parts = new Intl.DateTimeFormat('en-US', {
+        timeZone: 'Asia/Colombo',
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+        hour: '2-digit',
+        minute: '2-digit',
+        hour12: true,
+      }).formatToParts(dt);
+      const getPart = (type: Intl.DateTimeFormatPartTypes) =>
+        parts.find((p) => p.type === type)?.value || '';
+      return `${getPart('year')}-${getPart('month')}-${getPart('day')} ${getPart('hour').padStart(2, '0')}:${getPart('minute').padStart(2, '0')} ${getPart('dayPeriod').toUpperCase() || 'AM'}`;
+    };
+
+    const resolveColomboBound = (raw: string | Date | undefined, isEnd: boolean, fallbackYmd: string): Date => {
+      if (!raw) {
+        return new Date(`${fallbackYmd}T${isEnd ? '23:59:59.999' : '00:00:00.000'}+05:30`);
+      }
+      if (raw instanceof Date) {
+        const ymd = toColomboYMD(raw);
+        return new Date(`${ymd}T${isEnd ? '23:59:59.999' : '00:00:00.000'}+05:30`);
+      }
+      const trimmed = String(raw).trim();
+      const ymdMatch = /^(\d{4})-(\d{1,2})-(\d{1,2})$/.exec(trimmed);
+      if (ymdMatch) {
+        const ymd = `${ymdMatch[1]}-${ymdMatch[2].padStart(2, '0')}-${ymdMatch[3].padStart(2, '0')}`;
+        return new Date(`${ymd}T${isEnd ? '23:59:59.999' : '00:00:00.000'}+05:30`);
+      }
+      const parsed = new Date(trimmed);
+      if (!isNaN(parsed.getTime())) {
+        const ymd = toColomboYMD(parsed);
+        return new Date(`${ymd}T${isEnd ? '23:59:59.999' : '00:00:00.000'}+05:30`);
+      }
+      return new Date(`${fallbackYmd}T${isEnd ? '23:59:59.999' : '00:00:00.000'}+05:30`);
+    };
+
+    const todayYmd = toColomboYMD(new Date());
+    const monthStartYmd = `${todayYmd.slice(0, 8)}01`;
+
+    let startBound = resolveColomboBound(filters.startDate, false, monthStartYmd);
+    let endBound = resolveColomboBound(filters.endDate, true, todayYmd);
+
+    if (startBound > endBound) {
+      const tmp = startBound;
+      startBound = new Date(`${toColomboYMD(endBound)}T00:00:00.000+05:30`);
+      endBound = new Date(`${toColomboYMD(tmp)}T23:59:59.999+05:30`);
+    }
+
+    const parsedProductId =
+      filters.productId && !isNaN(Number(filters.productId)) && Number(filters.productId) > 0
+        ? Number(filters.productId)
+        : undefined;
+
+    const logs = await prisma.batchActivityLog.findMany({
+      where: {
+        action: { in: ['LOG_SEWN', 'SEWN'] },
+        timestamp: { gte: startBound, lte: endBound },
+        productionOrder: {
+          status: { not: 'CANCELLED' },
+          ...(parsedProductId ? { productId: parsedProductId } : {}),
+        },
+      },
+      include: {
+        productionOrder: {
+          select: {
+            id: true,
+            productionNo: true,
+            status: true,
+            productId: true,
+            targetProducts: true,
+            product: {
+              select: {
+                id: true,
+                name: true,
+                images: { take: 1, select: { imageUrl: true } },
+                variants: { take: 1, select: { sku: true } },
+              },
+            },
+          },
+        },
+      },
+      orderBy: [{ timestamp: 'asc' }, { id: 'asc' }],
+    });
+
+    const searchQ = (filters.search || '').trim().toLowerCase();
+
+    const rawRows = logs
+      .map((log) => {
+        const order = log.productionOrder;
+        const tpList = parseTargetProducts(order?.targetProducts);
+        const tpNames = Array.from(new Set(tpList.map((t: any) => t?.productName).filter(Boolean)));
+        const garmentName =
+          order?.product?.name ||
+          (tpNames.length > 0 ? tpNames.join(', ') : `Product #${order?.productId || ''}`);
+        const sku = order?.product?.variants?.[0]?.sku || tpList[0]?.sku || '';
+        const image = order?.product?.images?.[0]?.imageUrl || null;
+        const sewnDate = toColomboYMD(log.timestamp);
+        const sewnDateTime = formatColomboDateTime(log.timestamp);
+        const qty = Math.max(0, Math.round((Number(log.quantity) || 0) * 100) / 100);
+
+        return {
+          id: log.id,
+          productionOrderId: log.productionOrderId,
+          cuttingNo: order?.productionNo || `#${log.productionOrderId}`,
+          productionNo: order?.productionNo || `#${log.productionOrderId}`,
+          batchStatus: order?.status || 'LINE',
+          productId: order?.productId || 0,
+          garmentName,
+          productName: garmentName,
+          sku,
+          image,
+          operatorName: log.userName || 'Sewing Supervisor',
+          quantity: qty,
+          sewnQty: qty,
+          sewnDate,
+          sewnDateTime,
+          timestamp: log.timestamp.toISOString(),
+          notes: log.notes || '',
+          dayTotalQty: 0,
+          cumulativeTotalQty: 0,
+        };
+      })
+      .filter((r) => {
+        if (r.quantity <= 0) return false;
+        if (!searchQ) return true;
+        return (
+          r.cuttingNo.toLowerCase().includes(searchQ) ||
+          r.garmentName.toLowerCase().includes(searchQ) ||
+          r.sku.toLowerCase().includes(searchQ) ||
+          r.operatorName.toLowerCase().includes(searchQ) ||
+          r.notes.toLowerCase().includes(searchQ)
+        );
+      });
+
+    // Compute per-day totals and running cumulative output in chronological order
+    const dayTotalsMap = new Map<string, number>();
+    for (const r of rawRows) {
+      dayTotalsMap.set(r.sewnDate, (dayTotalsMap.get(r.sewnDate) || 0) + r.quantity);
+    }
+
+    const dayCumulativeMap = new Map<string, number>();
+    let runningCumulative = 0;
+    const sortedDays = Array.from(dayTotalsMap.keys()).sort();
+    for (const day of sortedDays) {
+      runningCumulative += dayTotalsMap.get(day) || 0;
+      dayCumulativeMap.set(day, runningCumulative);
+    }
+
+    const styleMap = new Map<
+      number,
+      { productId: number; garmentName: string; sku: string; totalSewnQty: number; entryCount: number }
+    >();
+    const uniqueBatches = new Set<number>();
+
+    for (const r of rawRows) {
+      r.dayTotalQty = dayTotalsMap.get(r.sewnDate) || r.quantity;
+      r.cumulativeTotalQty = dayCumulativeMap.get(r.sewnDate) || r.quantity;
+      uniqueBatches.add(r.productionOrderId);
+
+      const existingStyle = styleMap.get(r.productId);
+      if (existingStyle) {
+        existingStyle.totalSewnQty += r.quantity;
+        existingStyle.entryCount += 1;
+      } else {
+        styleMap.set(r.productId, {
+          productId: r.productId,
+          garmentName: r.garmentName,
+          sku: r.sku,
+          totalSewnQty: r.quantity,
+          entryCount: 1,
+        });
+      }
+    }
+
+    const styleBreakdown = Array.from(styleMap.values()).sort(
+      (a, b) => b.totalSewnQty - a.totalSewnQty
+    );
+
+    // Return newest-first for interactive UI tables (PDF/CSV can sort ASC for register order)
+    const itemsDesc = [...rawRows].sort((a, b) => {
+      const ta = new Date(a.timestamp).getTime();
+      const tb = new Date(b.timestamp).getTime();
+      if (tb !== ta) return tb - ta;
+      return b.id - a.id;
+    });
+
+    return {
+      items: itemsDesc,
+      summary: {
+        totalSewnQty: runningCumulative,
+        totalEntries: rawRows.length,
+        activeDaysCount: sortedDays.length,
+        uniqueStylesCount: styleBreakdown.length,
+        uniqueBatchesCount: uniqueBatches.size,
+        styleBreakdown,
+        startDate: toColomboYMD(startBound),
+        endDate: toColomboYMD(endBound),
+      },
+    };
+  }
 }
 
 export default new ProductionService();

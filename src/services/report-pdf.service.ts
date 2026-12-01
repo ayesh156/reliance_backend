@@ -84,13 +84,13 @@ function getProductionStageColumns(stageFilter?: string): (ColumnDef & { sumKey?
 
   if (norm === 'SEWING_SEWN') {
     return [
-      { header: 'CUTTING NO', width: 60, key: 'cuttingNo' },
-      { header: 'ACT DATE', width: 55, key: 'stageDate', format: fmtDate },
-      { header: 'GARMENT / STYLE', width: 160.28, key: 'productName' },
-      { header: 'LINE INTAKE', width: 55, align: 'center', key: 'lineIntakeQty', format: fmtNum, sumKey: 'lineIntakeQty' },
-      { header: 'SEWN / WASH READY', width: 75, align: 'center', key: 'sewnQty', format: fmtNum, sumKey: 'sewnQty' },
-      { header: 'REM SEW', width: 55, align: 'center', key: 'remainingToSew', format: fmtNum, sumKey: 'remainingToSew' },
-      { header: 'STATUS', width: 50, align: 'center', key: 'status', format: fmtStatus },
+      { header: 'DATE & TIME', width: 92, key: 'sewnDateTime' },
+      { header: 'CUTTING NO', width: 65, key: 'cuttingNo' },
+      { header: 'GARMENT / STYLE', width: 123.28, key: 'garmentName' },
+      { header: 'OPERATOR', width: 70, key: 'operatorName' },
+      { header: 'SEWN QTY', width: 52, align: 'right', key: 'sewnQty', format: fmtNum, sumKey: 'sewnQty' },
+      { header: 'DAY TOTAL', width: 52, align: 'right', key: 'dayTotalQty', format: fmtNum },
+      { header: 'CUMULATIVE', width: 56, align: 'right', key: 'cumulativeTotalQty', format: fmtNum },
     ];
   }
 
@@ -413,6 +413,22 @@ function getModuleKpiCards(
         { label: '2. TOTAL IRONED', value: `${totalIronedQty.toLocaleString('en-LK')} Pcs` },
         { label: '3. TOTAL PACKED', value: `${totalPackedQty.toLocaleString('en-LK')} Pcs` },
         { label: '4. TOTAL FINISHING OUTPUT', value: `${totalFinishingOutput.toLocaleString('en-LK')} Pcs` }
+      );
+      return cards;
+    }
+
+    const isSewnStage = normStage === 'SEWING_SEWN';
+    if (isSewnStage) {
+      const sewnRows = tableItems || [];
+      const totalSewnQty = sewnRows.reduce((s, r) => s + Number(r.sewnQty ?? r.quantity ?? 0), 0);
+      const uniqueDays = new Set(sewnRows.map((r) => r.sewnDate).filter(Boolean)).size;
+      const uniqueStyles = new Set(sewnRows.map((r) => r.productId).filter(Boolean)).size;
+      const uniqueBatches = new Set(sewnRows.map((r) => r.productionOrderId).filter(Boolean)).size;
+      cards.push(
+        { label: '1. TOTAL SEWN OUTPUT', value: `${totalSewnQty.toLocaleString('en-LK')} Pcs` },
+        { label: '2. SEWN LOG ENTRIES', value: `${sewnRows.length} Logs` },
+        { label: '3. ACTIVE SEWING DAYS', value: `${uniqueDays} Days` },
+        { label: '4. STYLES / BATCHES', value: `${uniqueStyles} Styles • ${uniqueBatches} Cuts` }
       );
       return cards;
     }

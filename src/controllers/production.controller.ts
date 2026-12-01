@@ -67,6 +67,30 @@ export class ProductionController {
   }
 
   /**
+   * GET /api/production/daily-sewn-logs
+   * Fetch factory-register-accurate Daily Sewn Output logs filtered by Asia/Colombo (+05:30)
+   * date range, optional productId (garment/style), and search query.
+   */
+  async getDailySewnLogs(req: Request, res: Response, next: NextFunction) {
+    try {
+      const startDate = typeof req.query.startDate === 'string' ? req.query.startDate : undefined;
+      const endDate = typeof req.query.endDate === 'string' ? req.query.endDate : undefined;
+      const productId = req.query.productId ? Number(req.query.productId) : undefined;
+      const search = typeof req.query.search === 'string' ? req.query.search : undefined;
+
+      const result = await productionService.getDailySewnLogReport({
+        startDate,
+        endDate,
+        productId,
+        search,
+      });
+      return sendSuccess(res, result);
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  /**
    * GET /api/production/summary
    * Fetch production KPIs, material breakdowns, and filtered records based on date queries.
    */
