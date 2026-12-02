@@ -1242,6 +1242,7 @@ export class ProductionService {
     });
 
     const completedQty = Math.max(0, Number(payload.completedQty) || 0);
+    // Non-negative piece tolerance (>= 0) so Cutting No, dates, materials, or notes can be edited even if piece count is 0
     const mappedTotalQty = allMappedProducts.reduce((sum, p) => sum + (Number(p.plannedQty) || 0), 0);
     const targetQuantity = payload.targetQuantity !== undefined && Number(payload.targetQuantity) >= 0
       ? Number(payload.targetQuantity)
@@ -1289,6 +1290,32 @@ export class ProductionService {
 
       if (!existingOrder) {
         throw new HttpException(404, 'Production order not found');
+      }
+
+      // Normalize & validate optional Cutting No (productionNo) rename
+      const nextProductionNo =
+        typeof payload.productionNo === 'string'
+          ? payload.productionNo.trim()
+          : existingOrder.productionNo;
+
+      if (nextProductionNo.length === 0) {
+        throw new HttpException(400, 'Cutting No cannot be empty.');
+      }
+
+      if (nextProductionNo !== existingOrder.productionNo) {
+        const duplicateOrder = await tx.productionOrder.findFirst({
+          where: {
+            productionNo: nextProductionNo,
+            id: { not: orderId },
+          },
+          select: { id: true },
+        });
+        if (duplicateOrder) {
+          throw new HttpException(
+            409,
+            `Cutting No "${nextProductionNo}" is already in use by another batch.`
+          );
+        }
       }
 
       // Resolve product ID: explicit, or from mapped products, or existing
@@ -1408,7 +1435,7 @@ export class ProductionService {
               quantity: mat.netConsumedQty,
               previousStock: prevStock,
               newStock: newStock,
-              reference: `Updated Production batch #${existingOrder.productionNo} for ${product.name} (Issued: ${mat.issuedQty}, Returned: ${mat.returnedQty}, ${mat.piecesCount} Rolls/Pcs)`,
+              reference: `Updated Production batch #${nextProductionNo} for ${product.name} (Issued: ${mat.issuedQty}, Returned: ${mat.returnedQty}, ${mat.piecesCount} Rolls/Pcs)`,
               recordedBy: userId || null,
               productionOrderId: orderId,
               garmentName: product.name,
@@ -1475,10 +1502,11 @@ export class ProductionService {
 
       const totalCutQty = allMappedProducts.reduce((sum, p) => sum + (Number(p.cutQty) || 0), 0);
 
-      // 6. Update production order
+      // 6. Update production order (including optional Cutting No rename)
       const updatedOrder = await tx.productionOrder.update({
         where: { id: orderId },
         data: {
+          productionNo: nextProductionNo,
           productId: resolvedProductId,
           variantId: targetVariantId,
           targetQuantity,
@@ -1597,6 +1625,33 @@ export class ProductionService {
             userName: preservedUserName,
             quantity: targetQuantity,
           },
+        });
+      }
+
+      // 7. If Cutting No changed, synchronize denormalized batch references in remaining
+      //    raw_material_movements (e.g. SCRAP_RETURN / AUDIT_ADJUST) and material_logs.
+      if (nextProductionNo !== existingOrder.productionNo) {
+        const remainingLinkedMovements = await tx.rawMaterialMovement.findMany({
+          where: {
+            productionOrderId: orderId,
+            movementType: { not: MaterialMovementType.PRODUCTION_USE },
+          },
+          select: { id: true, reference: true },
+        });
+        for (const mov of remainingLinkedMovements) {
+          if (mov.reference && mov.reference.includes(existingOrder.productionNo)) {
+            await tx.rawMaterialMovement.update({
+              where: { id: mov.id },
+              data: {
+                reference: mov.reference.split(existingOrder.productionNo).join(nextProductionNo),
+              },
+            });
+          }
+        }
+
+        await tx.materialLog.updateMany({
+          where: { productionOrderId: orderId },
+          data: { batchNumber: nextProductionNo },
         });
       }
 
