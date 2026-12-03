@@ -54,14 +54,17 @@ export class InvoicePdfService {
       ? Number(order.tenderedAmount) 
       : Number(order.paidAmount || 0);
     const isReturnBill = Boolean(order.isReturnBill === true || Number(order.totalAmount) < 0);
-    const trueReturnCreditApplied = Math.abs(Number(order.totalAmount || total || 0)) - (Number(order.refundedCashAmount) || 0);
-    const returnCreditApplied = trueReturnCreditApplied;
     const refundedCashAmount = Number(order.refundedCashAmount || 0);
+    const trueReturnCreditApplied = Math.max(0, Math.abs(Number(order.totalAmount || total || 0)) - refundedCashAmount);
+    const returnCreditApplied = trueReturnCreditApplied;
+    const isCashRefundReturn = isReturnBill && refundedCashAmount > 0 && trueReturnCreditApplied <= 0;
 
     const isWholesale = order.source === 'POS_WHOLESALE' || order.orderType === 'WHOLESALE';
-    const paymentMethodLabel = order.paymentMethod 
-      ? order.paymentMethod.toUpperCase() 
-      : (isReturnBill ? 'RETURN CREDIT' : (isWholesale ? 'WHOLESALE CREDIT' : 'CASH'));
+    const paymentMethodLabel = isCashRefundReturn
+      ? 'CASH REFUND'
+      : (order.paymentMethod
+        ? order.paymentMethod.toUpperCase()
+        : (isReturnBill ? 'RETURN CREDIT' : (isWholesale ? 'WHOLESALE CREDIT' : 'CASH')));
 
     const invoiceTitle = isReturnBill ? 'RETURN INVOICE' : (isWholesale ? 'WHOLESALE INVOICE' : 'INVOICE');
 
@@ -640,7 +643,7 @@ export class InvoicePdfService {
     }
 
     if (isReturnBill) {
-      const creditApplied = Math.abs(Number(order.totalAmount || total || 0)) - (Number(order.refundedCashAmount) || 0);
+      const creditApplied = Math.max(0, Math.abs(Number(order.totalAmount || total || 0)) - refundedCashAmount);
       const updatedBalance = Number(order.customer?.outstandingBalance || 0);
       const prevDue = updatedBalance + creditApplied;
 
@@ -657,42 +660,65 @@ export class InvoicePdfService {
       doc.moveTo(sumX, curY).lineTo(rightMargin, curY).lineWidth(1.8).strokeColor('#000000').stroke();
       curY += 5;
 
-      // 3. Previous Due (Before Return):
-      renderSummaryRow('Previous Due (Before Return):', `Rs ${formatNumber(prevDue)}`, {
-        isBold: true,
-        fontSize: 9,
-        labelColor: '#000000',
-        valColor: '#000000'
-      });
+      if (isCashRefundReturn) {
+        // Explicit CASH Refund Return: show Cash Refunded to Customer, do NOT show Previous Due deduction
+        renderSummaryRow('Cash Refunded to Customer:', `Rs ${formatNumber(refundedCashAmount)}`, {
+          isBold: true,
+          fontSize: 9.5,
+          labelColor: '#059669',
+          valColor: '#059669'
+        });
 
-      // 4. Deducted from Previous Due:
-      renderSummaryRow('Deducted from Previous Due:', `- Rs ${formatNumber(creditApplied)}`, {
-        isBold: true,
-        fontSize: 9,
-        labelColor: '#059669',
-        valColor: '#059669'
-      });
+        if (updatedBalance > 0) {
+          renderSummaryRow('Credit Due (Unchanged):', `Rs ${formatNumber(updatedBalance)}`, {
+            isBold: true,
+            fontSize: 9,
+            labelColor: '#374151',
+            valColor: '#374151'
+          });
+        }
+        doc.moveTo(sumX, curY).lineTo(rightMargin, curY).lineWidth(2).strokeColor('#000000').stroke();
+        curY += 8;
+      } else {
+        // 3. Previous Due (Before Return):
+        renderSummaryRow('Previous Due (Before Return):', `Rs ${formatNumber(prevDue)}`, {
+          isBold: true,
+          fontSize: 9,
+          labelColor: '#000000',
+          valColor: '#000000'
+        });
 
-      // 5. Cash Refunded (If Any):
-      renderSummaryRow('Cash Refunded (If Any):', `Rs ${formatNumber(Number(order.refundedCashAmount) || 0)}`, {
-        isBold: true,
-        fontSize: 9,
-        labelColor: (Number(order.refundedCashAmount) || 0) > 0 ? '#b91c1c' : '#374151',
-        valColor: (Number(order.refundedCashAmount) || 0) > 0 ? '#b91c1c' : '#374151'
-      });
+        // 4. Deducted from Previous Due:
+        renderSummaryRow('Deducted from Previous Due:', `- Rs ${formatNumber(creditApplied)}`, {
+          isBold: true,
+          fontSize: 9,
+          labelColor: '#059669',
+          valColor: '#059669'
+        });
 
-      // 6. Updated Outstanding Balance:
-      doc.moveTo(sumX, curY).lineTo(rightMargin, curY).lineWidth(1.2).strokeColor('#000000').stroke();
-      curY += 4;
-      renderSummaryRow('Updated Outstanding Balance:', `Rs ${formatNumber(updatedBalance)}`, {
-        isBold: true,
-        fontSize: 10.5,
-        labelColor: '#000000',
-        valColor: '#000000',
-        bottomPadding: 4
-      });
-      doc.moveTo(sumX, curY).lineTo(rightMargin, curY).lineWidth(2).strokeColor('#000000').stroke();
-      curY += 8;
+        // 5. Cash Refunded (If Any):
+        if (refundedCashAmount > 0) {
+          renderSummaryRow('Cash Refunded (If Any):', `Rs ${formatNumber(refundedCashAmount)}`, {
+            isBold: true,
+            fontSize: 9,
+            labelColor: '#b91c1c',
+            valColor: '#b91c1c'
+          });
+        }
+
+        // 6. Updated Outstanding Balance:
+        doc.moveTo(sumX, curY).lineTo(rightMargin, curY).lineWidth(1.2).strokeColor('#000000').stroke();
+        curY += 4;
+        renderSummaryRow('Updated Outstanding Balance:', `Rs ${formatNumber(updatedBalance)}`, {
+          isBold: true,
+          fontSize: 10.5,
+          labelColor: '#000000',
+          valColor: '#000000',
+          bottomPadding: 4
+        });
+        doc.moveTo(sumX, curY).lineTo(rightMargin, curY).lineWidth(2).strokeColor('#000000').stroke();
+        curY += 8;
+      }
     } else {
       // 3. Net Bill Total: Solid 1.2pt Top, Solid 1.8pt Bottom
       const totalDueLabel = hasReturns ? 'Net Bill Total (After Returns)' : 'Net Bill Total';

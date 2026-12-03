@@ -162,7 +162,7 @@ export class OrderService {
 
           const rawQty = parseInt(String(item.quantity), 10);
           const qty = isNaN(rawQty) || Math.abs(rawQty) <= 0 ? 1 : Math.abs(rawQty);
-          const isReturnItem = Boolean(item.isReturn || rawQty < 0);
+          const isReturnItem = Boolean(data.isReturnBill || item.isReturn || rawQty < 0);
 
           const variant = await tx.productVariant.findUnique({
             where: { id: rawVariantId },
@@ -260,9 +260,26 @@ export class OrderService {
         const subtotal = !isNaN(rawSubtotal) && rawSubtotal >= 0 ? rawSubtotal : totalSaleValue;
         const isFullPaid = isReturnBill ? true : (paid >= total);
 
+        // 2.5. Explicit Return Bill Payment-Method Classification (CREDIT vs CASH)
+        const normalizedReturnMethod = String(data.paymentMethod || '').toUpperCase();
+        const isReturnCreditMode = isReturnBill && (normalizedReturnMethod === 'CREDIT' || normalizedReturnMethod === 'RETURN_CREDIT');
+        const isReturnCashMode = isReturnBill && !isReturnCreditMode;
+        const absReturnVal = isReturnBill ? Math.abs(total) : 0;
+
         // Prepare Multi-Split, Multi-Cheque or standard payments with safe date parsing
         let paymentCreateEntries: any[] = [];
-        if (!isReturnBill) {
+        if (isReturnBill) {
+          if (isReturnCashMode && absReturnVal > 0) {
+            // Direct Cash Refund to Customer: record negative cash outflow in OrderPayment
+            paymentCreateEntries = [
+              {
+                amount: -absReturnVal,
+                method: 'CASH',
+                reference: 'Cash refund for Return Bill',
+              },
+            ];
+          }
+        } else {
           if (Array.isArray(data.splitPayments) && data.splitPayments.length > 0) {
             paymentCreateEntries = data.splitPayments
               .filter((s) => s && !isNaN(Number(s.amount)) && Number(s.amount) > 0)
@@ -414,6 +431,21 @@ export class OrderService {
         const resolvedShippingAddress = (data as any).shippingAddress || (data as any).customerAddress || targetCustomer?.address || null;
         const resolvedCity = (data as any).city || (data as any).customerCity || targetCustomer?.city || null;
 
+        // Enforce registered customer when settling a Return Bill against CREDIT balance
+        if (isReturnCreditMode && !targetCustomerId) {
+          throw new HttpException(
+            400,
+            'Please select a registered customer to settle return credit against existing credit balance, or switch Payment Method to Cash Refund.'
+          );
+        }
+
+        const initialRefundedCash = isReturnBill
+          ? (isReturnCashMode ? absReturnVal : 0)
+          : sanitizedRefundedCash;
+        const resolvedOrderPaymentMethod = isReturnBill
+          ? (isReturnCashMode ? 'CASH' : (normalizedReturnMethod === 'RETURN_CREDIT' ? 'RETURN_CREDIT' : 'CREDIT'))
+          : (data.paymentMethod || 'CASH');
+
         const rawDiscVal = Number((data as any).discountValue ?? (data as any).discountInput);
         const safeOrderDiscountValue = isNaN(rawDiscVal) ? 0 : Math.max(0, rawDiscVal);
 
@@ -435,11 +467,11 @@ export class OrderService {
             paidAmount: isReturnBill ? 0 : paid,
             settledDueAmount: sanitizedSettledDue,
             status: isReturnBill ? OrderStatus.PAID : (isFullPaid ? OrderStatus.PAID : OrderStatus.PROCESSING),
-            paymentMethod: isReturnBill ? 'RETURN_CREDIT' : (data.paymentMethod || 'CASH'),
+            paymentMethod: resolvedOrderPaymentMethod,
             notes: finalOrderNotes,
             isReturnBill: isReturnBill,
             returnCreditApplied: 0,
-            refundedCashAmount: sanitizedRefundedCash,
+            refundedCashAmount: initialRefundedCash,
             items: {
               create: rawItems.map((i) => {
                 const rawVarId = Number(i.variantId);
@@ -520,75 +552,91 @@ export class OrderService {
             throw new HttpException(404, `Linked customer #${targetCustomerId} not found`);
           }
 
-          // ⭐ DEDICATED RETURN BILL & CUSTOMER CREDIT AUTO-DEDUCTION
-          // When submitting a Return Bill (or net invoice total is negative/return):
-          // Automatically apply the return credit against existing unpaid/partially-paid invoices (oldest first - FIFO)
-          if (isReturnBill || totalReturnValue > 0) {
-            const rawReturnCredit = isReturnBill ? (rawTotal < 0 ? Math.abs(rawTotal) : netReturnCredit) : (computedNet < 0 ? Math.abs(computedNet) : 0);
+          // ⭐ DEDICATED RETURN BILL SETTLEMENT: CREDIT (FIFO Due Offset) vs CASH (Direct Refund)
+          // Only settle against existing unpaid invoices & Customer.outstandingBalance when paymentMethod is CREDIT / RETURN_CREDIT.
+          // When paymentMethod is CASH, existing customer credit bills and outstandingBalance remain completely untouched.
+          if (isReturnCreditMode && absReturnVal > 0) {
+            const currentOutstandingBalance = Math.max(0, Number(customerRecord.outstandingBalance || 0));
+            const excessAmt = Math.max(0, Math.round((absReturnVal - currentOutstandingBalance) * 100) / 100);
+            const requestedExcessCash = Math.max(0, Number((data as any).excessCashRefund ?? sanitizedRefundedCash) || 0);
+            const finalRefundedCash = excessAmt > 0 ? Math.min(excessAmt, requestedExcessCash) : 0;
+            const finalReturnCreditApplied = Math.round((absReturnVal - finalRefundedCash) * 100) / 100;
 
-            if (rawReturnCredit > 0) {
-              let remainingCredit = rawReturnCredit;
-              let appliedCreditTotal = 0;
+            let remainingCredit = Math.min(absReturnVal, currentOutstandingBalance > 0 ? currentOutstandingBalance : absReturnVal);
+            let appliedToInvoices = 0;
 
-              // Fetch previous unpaid or partially paid credit invoices for this customer (oldest first)
-              const unpaidOrders = await tx.order.findMany({
-                where: {
-                  customerId: custId,
-                  id: { not: order.id },
-                  status: { not: OrderStatus.CANCELLED },
-                },
-                orderBy: { createdAt: 'asc' },
-              });
+            // Fetch previous unpaid or partially paid credit invoices for this customer (oldest first - FIFO)
+            const unpaidOrders = await tx.order.findMany({
+              where: {
+                customerId: custId,
+                id: { not: order.id },
+                status: { not: OrderStatus.CANCELLED },
+              },
+              orderBy: { createdAt: 'asc' },
+            });
 
-              for (const prevOrder of unpaidOrders) {
-                if (remainingCredit <= 0) break;
-                const prevDue = Math.max(0, Math.round((Number(prevOrder.totalAmount) - Number(prevOrder.paidAmount)) * 100) / 100);
-                if (prevDue <= 0) continue;
+            for (const prevOrder of unpaidOrders) {
+              if (remainingCredit <= 0) break;
+              const prevDue = Math.max(0, Math.round((Number(prevOrder.totalAmount) - Number(prevOrder.paidAmount)) * 100) / 100);
+              if (prevDue <= 0) continue;
 
-                const creditForThisOrder = Math.min(prevDue, remainingCredit);
-                const newPrevPaid = Math.round((Number(prevOrder.paidAmount) + creditForThisOrder) * 100) / 100;
-                const isPrevFullyPaid = newPrevPaid >= Number(prevOrder.totalAmount);
+              const creditForThisOrder = Math.min(prevDue, remainingCredit);
+              const newPrevPaid = Math.round((Number(prevOrder.paidAmount) + creditForThisOrder) * 100) / 100;
+              const isPrevFullyPaid = newPrevPaid >= Number(prevOrder.totalAmount);
 
-                await tx.order.update({
-                  where: { id: prevOrder.id },
-                  data: {
-                    paidAmount: newPrevPaid,
-                    status: isPrevFullyPaid ? OrderStatus.PAID : prevOrder.status,
-                    updatedAt: new Date(),
-                  },
-                });
-
-                await tx.orderPayment.create({
-                  data: {
-                    orderId: prevOrder.id,
-                    amount: creditForThisOrder,
-                    method: 'RETURN_CREDIT',
-                    reference: `Return credit applied from Invoice #${order.invoiceNumber || order.id}`,
-                    createdAt: new Date(),
-                  },
-                });
-
-                remainingCredit = Math.round((remainingCredit - creditForThisOrder) * 100) / 100;
-                appliedCreditTotal = Math.round((appliedCreditTotal + creditForThisOrder) * 100) / 100;
-              }
-
-              // Decrement customer's overall credit/due balance accurately
-              await tx.customer.update({
-                where: { id: custId },
-                data: {
-                  outstandingBalance: { decrement: rawReturnCredit },
-                },
-              });
-
-              // Update returnCreditApplied on this order
               await tx.order.update({
-                where: { id: order.id },
+                where: { id: prevOrder.id },
                 data: {
-                  returnCreditApplied: appliedCreditTotal,
+                  paidAmount: newPrevPaid,
+                  status: isPrevFullyPaid ? OrderStatus.PAID : prevOrder.status,
+                  updatedAt: new Date(),
                 },
               });
-              order.returnCreditApplied = appliedCreditTotal;
+
+              await tx.orderPayment.create({
+                data: {
+                  orderId: prevOrder.id,
+                  amount: creditForThisOrder,
+                  method: 'RETURN_CREDIT',
+                  reference: `Return credit applied from Invoice #${order.invoiceNumber || order.id}`,
+                  createdAt: new Date(),
+                },
+              });
+
+              remainingCredit = Math.round((remainingCredit - creditForThisOrder) * 100) / 100;
+              appliedToInvoices = Math.round((appliedToInvoices + creditForThisOrder) * 100) / 100;
             }
+
+            // Decrement customer's overall credit/due balance by exact credit applied (zero drift)
+            await tx.customer.update({
+              where: { id: custId },
+              data: {
+                outstandingBalance: { decrement: finalReturnCreditApplied },
+              },
+            });
+
+            // Record excess cash refund outflow if any excess was refunded in cash
+            if (finalRefundedCash > 0) {
+              await tx.orderPayment.create({
+                data: {
+                  orderId: order.id,
+                  amount: -finalRefundedCash,
+                  method: 'CASH',
+                  reference: 'Excess cash refund for Return Bill',
+                },
+              });
+            }
+
+            // Persist exact credit applied & cash refunded on this return order
+            await tx.order.update({
+              where: { id: order.id },
+              data: {
+                returnCreditApplied: finalReturnCreditApplied,
+                refundedCashAmount: finalRefundedCash,
+              },
+            });
+            order.returnCreditApplied = finalReturnCreditApplied;
+            order.refundedCashAmount = finalRefundedCash;
           }
 
           // Standard Sale Debt Settlement & Outstanding Balance Propagation (for non-return purchases)
@@ -1425,7 +1473,8 @@ export class OrderService {
 
       // 2. Validate and adjust new stock (deduct standard items, stage returns in return inventory)
       for (const newItem of data.items) {
-        const isRet = Boolean((newItem as any).isReturn || newItem.quantity < 0);
+        // Return items (isReturn === true or Return Bill mode) bypass warehouse stock availability checks
+        const isRet = Boolean((data as any).isReturnBill || (newItem as any).isReturn || newItem.quantity < 0);
         const absQty = Math.abs(newItem.quantity);
         const variant = await tx.productVariant.findUnique({
           where: { id: newItem.variantId },
@@ -1475,11 +1524,23 @@ export class OrderService {
       const newPaid = isReturnBill ? 0 : Math.min(newTotal, Math.max(0, Number(data.paidAmount || 0)));
       const newCreditDue = isReturnBill ? newTotal : Math.max(0, newTotal - newPaid);
       const newSettledDue = data.settledDueAmount !== undefined ? Math.max(0, Number(data.settledDueAmount) || 0) : oldSettledDue;
-      const refundedCash = (data as any).refundedCashAmount !== undefined
-        ? Math.max(0, Number((data as any).refundedCashAmount) || 0)
-        : Number(existing.refundedCashAmount || 0);
+
+      const normalizedReturnMethod = String(data.paymentMethod || existing.paymentMethod || '').toUpperCase();
+      const isReturnCreditMode = isReturnBill && (normalizedReturnMethod === 'CREDIT' || normalizedReturnMethod === 'RETURN_CREDIT');
+      const isReturnCashMode = isReturnBill && !isReturnCreditMode;
+      const absNewReturnVal = isReturnBill ? Math.abs(newTotal) : 0;
+
+      const requestedRefundCash = (data as any).excessCashRefund !== undefined
+        ? Math.max(0, Number((data as any).excessCashRefund) || 0)
+        : ((data as any).refundedCashAmount !== undefined
+          ? Math.max(0, Number((data as any).refundedCashAmount) || 0)
+          : Number(existing.refundedCashAmount || 0));
+
+      const refundedCash = isReturnBill
+        ? (isReturnCashMode ? absNewReturnVal : Math.min(absNewReturnVal, requestedRefundCash))
+        : requestedRefundCash;
       const newReturnCreditApplied = isReturnBill
-        ? Math.max(0, Math.abs(newTotal) - refundedCash)
+        ? (isReturnCashMode ? 0 : Math.max(0, Math.round((absNewReturnVal - refundedCash) * 100) / 100))
         : Number(existing.returnCreditApplied || 0);
 
       let targetCustomerId = data.customerId ? Number(data.customerId) : existing.customerId;
@@ -1513,42 +1574,52 @@ export class OrderService {
       const resolvedShippingAddress = (data as any).shippingAddress || (data as any).customerAddress || targetCustomer?.address || existing.shippingAddress || null;
       const resolvedCity = (data as any).city || (data as any).customerCity || targetCustomer?.city || existing.city || null;
 
-      if (targetCustomerId) {
-        const custId = Number(targetCustomerId);
-        const isCustomerChanged = Boolean(existing.customerId && existing.customerId !== targetCustomerId);
+      if (isReturnCreditMode && !targetCustomerId) {
+        throw new HttpException(
+          400,
+          'Please select a registered customer to settle return credit against existing credit balance, or switch Payment Method to Cash Refund.'
+        );
+      }
+
+      if (targetCustomerId || (isReturnBill && existing.customerId)) {
+        const custId = Number(targetCustomerId || existing.customerId);
+        const isCustomerChanged = Boolean(existing.customerId && targetCustomerId && existing.customerId !== targetCustomerId);
 
         if (isReturnBill) {
-          // Return Bill customer debt sync
-          if (isCustomerChanged) {
-            // Revert return credit from previous customer
-            if (existing.customerId) {
+          // Determine prior credit applied to customer balance so switching CASH <-> CREDIT reverses cleanly
+          const oldMethodUpper = String(existing.paymentMethod || '').toUpperCase();
+          const oldWasCredit = oldMethodUpper === 'CREDIT' || oldMethodUpper === 'RETURN_CREDIT' || Number(existing.returnCreditApplied || 0) > 0;
+          const oldCreditApplied = oldWasCredit
+            ? (Number(existing.returnCreditApplied || 0) > 0
+              ? Number(existing.returnCreditApplied)
+              : Math.max(0, Math.abs(oldTotal) - Number(existing.refundedCashAmount || 0)))
+            : 0;
+
+          if (isCustomerChanged || !targetCustomerId) {
+            if (existing.customerId && oldCreditApplied > 0) {
               await tx.customer.update({
                 where: { id: existing.customerId },
-                data: { outstandingBalance: { increment: Math.abs(oldTotal) } },
+                data: { outstandingBalance: { increment: oldCreditApplied } },
               });
             }
-            // Apply return credit to new customer
-            const targetCustBal = Number(targetCustomer?.outstandingBalance || 0);
-            const newBal = Math.max(0, Math.round((targetCustBal - Math.abs(newTotal)) * 100) / 100);
-            await tx.customer.update({
-              where: { id: custId },
-              data: { outstandingBalance: newBal },
-            });
+            if (targetCustomerId && newReturnCreditApplied > 0) {
+              await tx.customer.update({
+                where: { id: Number(targetCustomerId) },
+                data: { outstandingBalance: { decrement: newReturnCreditApplied } },
+              });
+            }
           } else {
-            // Customer unchanged:
-            // If the Return Bill's total changed, adjust the customer's balance by the delta
-            const returnDelta = Math.abs(newTotal) - Math.abs(oldTotal);
-            if (Math.abs(returnDelta) > 0.001) {
-              const currentCustBal = Number(targetCustomer?.outstandingBalance || 0);
-              const newBal = Math.max(0, Math.round((currentCustBal - returnDelta) * 100) / 100);
+            // Same customer: apply exact net delta between newReturnCreditApplied and oldCreditApplied
+            // (If switching CREDIT -> CASH, newReturnCreditApplied is 0 so creditDelta is negative, restoring balance)
+            const creditDelta = Math.round((newReturnCreditApplied - oldCreditApplied) * 100) / 100;
+            if (Math.abs(creditDelta) > 0.001) {
               await tx.customer.update({
                 where: { id: custId },
-                data: { outstandingBalance: newBal },
+                data: { outstandingBalance: { decrement: creditDelta } },
               });
             }
-            // If returnDelta === 0, editing the Return Bill without changing its amount does NOT alter the customer's outstandingBalance!
           }
-        } else {
+        } else if (targetCustomerId) {
           // Standard Sales Invoice customer debt sync
           // 1. If settledDueAmount increased (or customer changed), apply incremental FIFO Settlement on previous unpaid invoices
           const settledDueToApply = isCustomerChanged
@@ -1646,7 +1717,17 @@ export class OrderService {
       await tx.orderPayment.deleteMany({ where: { orderId } });
 
       let paymentCreateEntries: any[] = [];
-      if (data.splitPayments && Array.isArray(data.splitPayments) && data.splitPayments.length > 0) {
+      if (isReturnBill) {
+        if (refundedCash > 0) {
+          paymentCreateEntries = [
+            {
+              amount: -refundedCash,
+              method: 'CASH',
+              reference: isReturnCashMode ? 'Cash refund for Return Bill' : 'Excess cash refund for Return Bill',
+            },
+          ];
+        }
+      } else if (data.splitPayments && Array.isArray(data.splitPayments) && data.splitPayments.length > 0) {
         paymentCreateEntries = data.splitPayments
           .filter((s) => Number(s.amount) > 0)
           .map((s) => {
@@ -1753,7 +1834,9 @@ export class OrderService {
           totalAmount: newTotal,
           paidAmount: newPaid,
           settledDueAmount: newSettledDue,
-          paymentMethod: isReturnBill ? 'RETURN_CREDIT' : (newCreditDue > 0 ? 'CREDIT' : data.paymentMethod || 'CASH'),
+          paymentMethod: isReturnBill
+            ? (isReturnCashMode ? 'CASH' : (normalizedReturnMethod === 'RETURN_CREDIT' ? 'RETURN_CREDIT' : 'CREDIT'))
+            : (newCreditDue > 0 ? 'CREDIT' : data.paymentMethod || 'CASH'),
           notes: finalOrderNotes,
           refundedCashAmount: refundedCash,
           returnCreditApplied: newReturnCreditApplied,
