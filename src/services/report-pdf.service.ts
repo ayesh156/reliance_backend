@@ -32,6 +32,22 @@ function formatAmountNum(val: number): string {
   return num.toLocaleString('en-LK', { minimumFractionDigits: 0, maximumFractionDigits: 2 });
 }
 
+/**
+ * Formats fabric yardage strictly to 2 decimal places with comma grouping.
+ */
+function formatYardsNum(val: number): string {
+  const num = Number(val || 0);
+  return num.toLocaleString('en-LK', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+}
+
+/**
+ * Formats integer piece/roll counts as whole integers with comma grouping (no .00 decimals).
+ */
+function formatIntCount(val: number): string {
+  const num = Math.round(Number(val || 0));
+  return num.toLocaleString('en-LK', { minimumFractionDigits: 0, maximumFractionDigits: 0 });
+}
+
 interface ColumnDef {
   header: string;
   width: number;
@@ -66,7 +82,8 @@ const MODULE_TITLES: Record<ReportModule, string> = {
 function getProductionStageColumns(stageFilter?: string): (ColumnDef & { sumKey?: string })[] {
   const norm = String(stageFilter || 'ALL STAGES').toUpperCase();
   const fmtDate = (d: any) => (d ? String(d).split('T')[0] : '-');
-  const fmtNum = (v: any) => formatAmountNum(Number(v || 0));
+  const fmtYards = (v: any) => formatYardsNum(Number(v || 0));
+  const fmtInt = (v: any) => formatIntCount(Number(v || 0));
   const fmtStatus = (v: any, r: any) => (r && r.isStockSynced ? 'IN STOCK' : (v || '-'));
 
   if (norm === 'CUTTING') {
@@ -75,9 +92,9 @@ function getProductionStageColumns(stageFilter?: string): (ColumnDef & { sumKey?
       { header: 'CUT DATE', width: 55, key: 'stageDate', format: fmtDate },
       { header: 'GARMENT / STYLE', width: 120.28, key: 'productName' },
       { header: 'RAW MATERIAL', width: 95, key: 'rawMaterialName' },
-      { header: 'ROLLS', width: 35, align: 'center', key: 'rolls', format: fmtNum, sumKey: 'rolls' },
-      { header: 'CUT (YARD)', width: 50, align: 'center', key: 'cutQtyYards', format: fmtNum, sumKey: 'cutQtyYards' },
-      { header: 'SENT LINE', width: 45, align: 'center', key: 'lineIntakeQty', format: fmtNum, sumKey: 'lineIntakeQty' },
+      { header: 'ROLLS', width: 35, align: 'center', key: 'rolls', format: fmtInt, sumKey: 'rolls' },
+      { header: 'CUT (YARD)', width: 50, align: 'center', key: 'cutQtyYards', format: fmtYards, sumKey: 'cutQtyYards' },
+      { header: 'SENT LINE', width: 45, align: 'center', key: 'lineIntakeQty', format: fmtInt, sumKey: 'lineIntakeQty' },
       { header: 'STATUS', width: 50, align: 'center', key: 'status', format: fmtStatus },
     ];
   }
@@ -88,9 +105,9 @@ function getProductionStageColumns(stageFilter?: string): (ColumnDef & { sumKey?
       { header: 'CUTTING NO', width: 65, key: 'cuttingNo' },
       { header: 'GARMENT / STYLE', width: 123.28, key: 'garmentName' },
       { header: 'OPERATOR', width: 70, key: 'operatorName' },
-      { header: 'SEWN QTY', width: 52, align: 'right', key: 'sewnQty', format: fmtNum, sumKey: 'sewnQty' },
-      { header: 'DAY TOTAL', width: 52, align: 'right', key: 'dayTotalQty', format: fmtNum },
-      { header: 'CUMULATIVE', width: 56, align: 'right', key: 'cumulativeTotalQty', format: fmtNum },
+      { header: 'SEWN QTY', width: 52, align: 'right', key: 'sewnQty', format: fmtInt, sumKey: 'sewnQty' },
+      { header: 'DAY TOTAL', width: 52, align: 'right', key: 'dayTotalQty', format: fmtInt },
+      { header: 'CUMULATIVE', width: 56, align: 'right', key: 'cumulativeTotalQty', format: fmtInt },
     ];
   }
 
@@ -99,9 +116,9 @@ function getProductionStageColumns(stageFilter?: string): (ColumnDef & { sumKey?
       { header: 'CUTTING NO', width: 60, key: 'cuttingNo' },
       { header: 'ACT DATE', width: 55, key: 'stageDate', format: fmtDate },
       { header: 'GARMENT / STYLE', width: 160.28, key: 'productName' },
-      { header: 'LINE INTAKE', width: 55, align: 'center', key: 'lineIntakeQty', format: fmtNum, sumKey: 'lineIntakeQty' },
-      { header: 'SEWN / WASH READY', width: 75, align: 'center', key: 'washReadyQty', format: fmtNum, sumKey: 'washReadyQty' },
-      { header: 'SENT WASH', width: 55, align: 'center', key: 'sentToWashQty', format: fmtNum, sumKey: 'sentToWashQty' },
+      { header: 'LINE INTAKE', width: 55, align: 'center', key: 'lineIntakeQty', format: fmtInt, sumKey: 'lineIntakeQty' },
+      { header: 'SEWN / WASH READY', width: 75, align: 'center', key: 'washReadyQty', format: fmtInt, sumKey: 'washReadyQty' },
+      { header: 'SENT WASH', width: 55, align: 'center', key: 'sentToWashQty', format: fmtInt, sumKey: 'sentToWashQty' },
       { header: 'STATUS', width: 50, align: 'center', key: 'status', format: fmtStatus },
     ];
   }
@@ -111,10 +128,10 @@ function getProductionStageColumns(stageFilter?: string): (ColumnDef & { sumKey?
       { header: 'CUTTING NO', width: 60, key: 'cuttingNo' },
       { header: 'ACT DATE', width: 55, key: 'stageDate', format: fmtDate },
       { header: 'GARMENT / STYLE', width: 130.28, key: 'productName' },
-      { header: 'LINE INTAKE', width: 50, align: 'center', key: 'lineIntakeQty', format: fmtNum, sumKey: 'lineIntakeQty' },
-      { header: 'SEWN / WASH READY', width: 70, align: 'center', key: 'sewnQty', format: fmtNum, sumKey: 'sewnQty' },
-      { header: 'SENT WASH', width: 48, align: 'center', key: 'sentToWashQty', format: fmtNum, sumKey: 'sentToWashQty' },
-      { header: 'REM SEW', width: 47, align: 'center', key: 'remainingToSew', format: fmtNum, sumKey: 'remainingToSew' },
+      { header: 'LINE INTAKE', width: 50, align: 'center', key: 'lineIntakeQty', format: fmtInt, sumKey: 'lineIntakeQty' },
+      { header: 'SEWN / WASH READY', width: 70, align: 'center', key: 'sewnQty', format: fmtInt, sumKey: 'sewnQty' },
+      { header: 'SENT WASH', width: 48, align: 'center', key: 'sentToWashQty', format: fmtInt, sumKey: 'sentToWashQty' },
+      { header: 'REM SEW', width: 47, align: 'center', key: 'remainingToSew', format: fmtInt, sumKey: 'remainingToSew' },
       { header: 'STATUS', width: 50, align: 'center', key: 'status', format: fmtStatus },
     ];
   }
@@ -124,9 +141,9 @@ function getProductionStageColumns(stageFilter?: string): (ColumnDef & { sumKey?
       { header: 'CUTTING NO', width: 65, key: 'cuttingNo' },
       { header: 'WASH DATE', width: 60, key: 'stageDate', format: fmtDate },
       { header: 'GARMENT / STYLE', width: 165.28, key: 'productName' },
-      { header: 'SENT WASH', width: 58, align: 'center', key: 'sentToWashQty', format: fmtNum, sumKey: 'sentToWashQty' },
-      { header: 'WASHED', width: 56, align: 'center', key: 'washedQty', format: fmtNum, sumKey: 'washedQty' },
-      { header: 'PENDING', width: 56, align: 'center', key: 'pendingAtWash', format: fmtNum, sumKey: 'pendingAtWash' },
+      { header: 'SENT WASH', width: 58, align: 'center', key: 'sentToWashQty', format: fmtInt, sumKey: 'sentToWashQty' },
+      { header: 'WASHED', width: 56, align: 'center', key: 'washedQty', format: fmtInt, sumKey: 'washedQty' },
+      { header: 'PENDING', width: 56, align: 'center', key: 'pendingAtWash', format: fmtInt, sumKey: 'pendingAtWash' },
       { header: 'STATUS', width: 50, align: 'center', key: 'status', format: fmtStatus },
     ];
   }
@@ -146,9 +163,9 @@ function getProductionStageColumns(stageFilter?: string): (ColumnDef & { sumKey?
         format: (v, r) => (r?.sku ? `${v || 'Garment'} (${r.sku})` : String(v || 'Garment')),
       },
       { header: 'ACTION', width: 55, align: 'center', key: 'actionType' },
-      { header: 'IRONED', width: 60, align: 'right', key: 'ironedQty', format: fmtNum, sumKey: 'ironedQty' },
-      { header: 'PACKED', width: 60, align: 'right', key: 'packedQty', format: fmtNum, sumKey: 'packedQty' },
-      { header: 'QTY (PCS)', width: 60, align: 'right', key: 'quantity', format: fmtNum, sumKey: 'quantity' },
+      { header: 'IRONED', width: 60, align: 'right', key: 'ironedQty', format: fmtInt, sumKey: 'ironedQty' },
+      { header: 'PACKED', width: 60, align: 'right', key: 'packedQty', format: fmtInt, sumKey: 'packedQty' },
+      { header: 'QTY (PCS)', width: 60, align: 'right', key: 'quantity', format: fmtInt, sumKey: 'quantity' },
     ];
   }
 
@@ -157,15 +174,16 @@ function getProductionStageColumns(stageFilter?: string): (ColumnDef & { sumKey?
       { header: 'CUTTING NO', width: 65, key: 'cuttingNo' },
       { header: 'COMP DATE', width: 60, key: 'stageDate', format: fmtDate },
       { header: 'GARMENT / STYLE', width: 165.28, key: 'productName' },
-      { header: 'CUT (YARD)', width: 58, align: 'center', key: 'cutQtyYards', format: fmtNum, sumKey: 'cutQtyYards' },
-      { header: 'FINISHED', width: 56, align: 'center', key: 'finishedQty', format: fmtNum, sumKey: 'finishedQty' },
-      { header: 'SYNCED', width: 56, align: 'center', key: 'syncedToStockQty', format: fmtNum, sumKey: 'syncedToStockQty' },
+      { header: 'CUT (YARD)', width: 58, align: 'center', key: 'cutQtyYards', format: fmtYards, sumKey: 'cutQtyYards' },
+      { header: 'FINISHED', width: 56, align: 'center', key: 'finishedQty', format: fmtInt, sumKey: 'finishedQty' },
+      { header: 'SYNCED', width: 56, align: 'center', key: 'syncedToStockQty', format: fmtInt, sumKey: 'syncedToStockQty' },
       { header: 'STATUS', width: 50, align: 'center', key: 'status', format: fmtStatus },
     ];
   }
 
   // Default: ALL STAGES
-  const fmtAllUpstream = (v: any, row: any) => (row?.rowType === 'FINISHING' ? '—' : fmtNum(v));
+  const fmtAllUpstreamInt = (v: any, row: any) => (row?.rowType === 'FINISHING' ? '—' : fmtInt(v));
+  const fmtAllUpstreamYards = (v: any, row: any) => (row?.rowType === 'FINISHING' ? '—' : fmtYards(v));
   return [
     { header: 'CUTTING NO', width: 55, key: 'cuttingNo' },
     { header: 'DATE', width: 52, key: 'stageDate', format: fmtDate },
@@ -175,19 +193,19 @@ function getProductionStageColumns(stageFilter?: string): (ColumnDef & { sumKey?
       key: 'productName',
       format: (v, r) => (r?.rowType === 'FINISHING' && r?.sku ? `${v || 'Garment'} (${r.sku})` : String(v || '-')),
     },
-    { header: 'CUT (YARD)', width: 48, align: 'center', key: 'cutQtyYards', format: fmtAllUpstream, sumKey: 'cutQtyYards' },
-    { header: 'LINE IN', width: 48, align: 'center', key: 'lineIntakeQty', format: fmtAllUpstream, sumKey: 'lineIntakeQty' },
-    { header: 'SEWN / WASH READY', width: 50, align: 'center', key: 'sewnQty', format: fmtAllUpstream, sumKey: 'sewnQty' },
-    { header: 'WASHED', width: 46, align: 'center', key: 'washedQty', format: fmtAllUpstream, sumKey: 'washedQty' },
+    { header: 'CUT (YARD)', width: 48, align: 'center', key: 'cutQtyYards', format: fmtAllUpstreamYards, sumKey: 'cutQtyYards' },
+    { header: 'LINE IN', width: 48, align: 'center', key: 'lineIntakeQty', format: fmtAllUpstreamInt, sumKey: 'lineIntakeQty' },
+    { header: 'SEWN / WASH READY', width: 50, align: 'center', key: 'sewnQty', format: fmtAllUpstreamInt, sumKey: 'sewnQty' },
+    { header: 'WASHED', width: 46, align: 'center', key: 'washedQty', format: fmtAllUpstreamInt, sumKey: 'washedQty' },
     {
       header: 'FINISHING',
       width: 52,
       align: 'center',
       key: 'finishedQty',
       format: (v, row) => {
-        if (row?.rowType === 'FINISHING') return fmtNum(row?.quantity ?? v);
+        if (row?.rowType === 'FINISHING') return fmtInt(row?.quantity ?? v);
         const n = Number(v || 0);
-        return n > 0 ? fmtNum(n) : '—';
+        return n > 0 ? fmtInt(n) : '—';
       },
       sumKey: 'finishedQty',
     },
@@ -456,12 +474,12 @@ function getModuleKpiCards(
       : Number(sum.totalSewnOutput || 0);
 
     cards.push(
-      { label: '1. TOTAL CUT QTY (YARD)', value: `${formatAmountNum(sum.totalCutQtyYards || sum.totalCutPieces || sum.totalMaterialsCut || 0)} Yards` },
-      { label: card2Label, value: `${formatAmountNum(card2Val)} Pcs` },
-      { label: card3Label, value: `${formatAmountNum(card3Val)} Pcs` },
-      { label: '4. IN WASH / WASHED', value: `${formatAmountNum(sum.inWashTotal || 0)} Pcs` },
-      { label: '5. TOTAL IRONED', value: `${Number(sum.totalIronedQty || 0).toLocaleString('en-LK')} Pcs` },
-      { label: '6. TOTAL PACKED', value: `${Number(sum.totalPackedQty || 0).toLocaleString('en-LK')} Pcs` }
+      { label: '1. TOTAL CUT QTY (YARD)', value: `${formatYardsNum(sum.totalCutQtyYards || sum.totalCutPieces || sum.totalMaterialsCut || 0)} Yards` },
+      { label: card2Label, value: `${formatIntCount(card2Val)} Pcs` },
+      { label: card3Label, value: `${formatIntCount(card3Val)} Pcs` },
+      { label: '4. IN WASH / WASHED', value: `${formatIntCount(sum.inWashTotal || 0)} Pcs` },
+      { label: '5. TOTAL IRONED', value: `${formatIntCount(sum.totalIronedQty || 0)} Pcs` },
+      { label: '6. TOTAL PACKED', value: `${formatIntCount(sum.totalPackedQty || 0)} Pcs` }
     );
   } else if (module === 'suppliers') {
     cards.push(
@@ -822,7 +840,7 @@ export class ReportPdfService {
           cellText = `Ironed: ${finIronSum.toLocaleString('en-LK')}\nPacked: ${finPackSum.toLocaleString('en-LK')}`;
         } else {
           const sumVal = batchOnlyRows.reduce((acc, r) => acc + (Number(r?.[col.sumKey!]) || 0), 0);
-          cellText = formatAmountNum(sumVal);
+          cellText = col.key === 'cutQtyYards' ? formatYardsNum(sumVal) : formatIntCount(sumVal);
         }
       } else if (col.key === 'status') {
         cellText =

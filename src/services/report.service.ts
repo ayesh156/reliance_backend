@@ -1,6 +1,6 @@
 import { prisma } from '../lib/prisma.ts';
 import { RawMaterialMovementService } from './rawMaterialMovement.service.ts';
-import productionService from './production.service.ts';
+import productionService, { parseTargetProducts } from './production.service.ts';
 import { HttpException } from '../middleware/error.middleware.ts';
 import { parseOrderStructuredNotes } from './order.service.ts';
 import { PaymentService } from './payment.service.ts';
@@ -1287,6 +1287,7 @@ export class ReportService {
 
     const normStageUpper = String(stageFilter || '').toUpperCase().trim();
     const isAllStages = !normStageUpper || normStageUpper === 'ALL' || normStageUpper === 'ALL STAGES';
+    const isCuttingOrAll = normStageUpper === 'CUTTING' || isAllStages;
     const isFinishingStage =
       normStageUpper === 'FINISHING / PACKING' ||
       normStageUpper === 'FINISHING' ||
@@ -1383,12 +1384,45 @@ export class ReportService {
       });
       const batchPeriodSewn = batchSewnLogsInRange.reduce((acc: number, l: any) => acc + (Number(l.quantity) || 0), 0);
 
+      // Identify latest ROLLBACK_LINE event so pre-rollback SEND_TO_LINE logs never inflate intake
+      const latestLineRollbackTs = logs.reduce((latest: number, l: any) => {
+        const act = String(l.action || '').toUpperCase();
+        const stg = String(l.stage || '').toUpperCase();
+        if (act === 'ROLLBACK_LINE' || (act.includes('ROLLBACK') && stg === 'LINE')) {
+          const ts = new Date(l.timestamp).getTime();
+          return !Number.isNaN(ts) && ts > latest ? ts : latest;
+        }
+        return latest;
+      }, -Infinity);
+
+      // Authoritative batch-level lineSentQty (falls back to summed targetProducts[].lineSentQty when order.lineSentQty === 0 and status !== 'CUTTING')
+      const tpList = parseTargetProducts((batch as any).targetProducts);
+      const tpLineSentSum = tpList.reduce(
+        (acc: number, tp: any) => acc + (Number(tp?.lineSentQty ?? tp?.sentToLineQty ?? 0) || 0),
+        0
+      );
+      const batchStatusUpper = String(batch.status || '').toUpperCase();
+      const rawOrderLineSent = Number(batch.lineSentQty || 0);
+      const authoritativeLineSentQty =
+        rawOrderLineSent > 0
+          ? rawOrderLineSent
+          : batchStatusUpper !== 'CUTTING' && tpLineSentSum > 0
+          ? tpLineSentSum
+          : 0;
+
       const batchIntakeLogsInRange = logs.filter((l: any) => {
         const act = String(l.action || '').toUpperCase();
         const isIntake = act === 'SEND_TO_LINE' || act === 'LINE_INTAKE' || (l.stage === 'LINE' && act === 'SEND_TO_LINE');
-        return isIntake && isInRange(l.timestamp);
+        if (!isIntake || !isInRange(l.timestamp)) return false;
+        if (latestLineRollbackTs > -Infinity) {
+          const ts = new Date(l.timestamp).getTime();
+          if (!Number.isNaN(ts) && ts <= latestLineRollbackTs) return false;
+        }
+        return true;
       });
-      const batchPeriodIntake = batchIntakeLogsInRange.reduce((acc: number, l: any) => acc + (Number(l.quantity) || 0), 0);
+      const rawPeriodIntake = batchIntakeLogsInRange.reduce((acc: number, l: any) => acc + (Number(l.quantity) || 0), 0);
+      // Cap period intake at authoritative order.lineSentQty so rollbacks can never inflate intake
+      const batchPeriodIntake = Math.min(rawPeriodIntake, authoritativeLineSentQty);
 
       const batchWashDispatchLogsInRange = logs.filter((l: any) => {
         const act = String(l.action || '').toUpperCase();
@@ -1454,8 +1488,8 @@ export class ReportService {
       // Stage 3: Total Sewn Output
       const batchSewnOutput = sewnUnits;
 
-      // Stage 4: In Wash / Washed
-      const batchWashTotal = Number(batch.sentToWashQty || 0) + Number(batch.washedQty || 0);
+      // Stage 4: In Wash / Washed — count each washed piece strictly ONCE (never sentToWashQty + washedQty)
+      const batchWashTotal = Math.max(Number(batch.sentToWashQty || 0), Number(batch.washedQty || 0));
 
       // Stage 5: Ironed & Packed / Finished (FinishingLog aggregate or completedQty or washedQty)
       const loggedFinishedUnits = (batch.finishLogs || []).reduce((acc, f) => acc + (Number(f.quantityFinished) || 0), 0);
@@ -1570,8 +1604,9 @@ export class ReportService {
         : 0;
       const periodRolls = hasCutInRange ? rolls : 0;
 
-      // Stage 2 & 3: Period-scoped Line Intake, Sewn Output & Sent to Wash
-      const periodLineIntakeQty = batchPeriodIntake;
+      // Stage 2 & 3: CUTTING & ALL views use authoritative order.lineSentQty (cross-month & rollback-safe);
+      // dedicated LINE / LINE_INTAKE stages use rollback-filtered period SEND_TO_LINE logs capped at order.lineSentQty.
+      const periodLineIntakeQty = isCuttingOrAll ? authoritativeLineSentQty : batchPeriodIntake;
       const periodSewnQty = batchPeriodSewn;
       const periodRemainingToSew = Math.max(0, periodLineIntakeQty - periodSewnQty);
 
@@ -1687,8 +1722,9 @@ export class ReportService {
         pendingAtWash: periodPendingAtWash,
         sewnQty: periodSewnQty,
         lineSentQty: periodLineIntakeQty,
+        sentToLineQty: periodLineIntakeQty,
         lineIntakeQty: periodLineIntakeQty,
-        totalLineIntakeQty: totalBatchLineSent,
+        totalLineIntakeQty: authoritativeLineSentQty,
         remainingToSew: periodRemainingToSew,
         receivedForFinishingQty: periodReceivedForFinishingQty,
         syncedToStockQty: periodSyncedToStockQty,
@@ -1800,7 +1836,12 @@ export class ReportService {
     const finalTotalLineIntake = Math.round(filteredTableItems.reduce((s, r) => s + Number(r.lineIntakeQty || 0), 0) * 100) / 100;
     const finalTotalSewn = Math.round(filteredTableItems.reduce((s, r) => s + Number(r.sewnQty || 0), 0) * 100) / 100;
     const finalTotalWashDispatch = Math.round(filteredTableItems.reduce((s, r) => s + Number(r.sentToWashQty || 0), 0) * 100) / 100;
-    const finalInWash = Math.round(filteredTableItems.reduce((s, r) => s + Number(r.sentToWashQty || 0) + Number(r.washedQty || 0), 0) * 100) / 100;
+    const finalInWash = Math.round(
+      filteredTableItems.reduce(
+        (s, r) => s + Math.max(Number(r.sentToWashQty || 0), Number(r.washedQty || 0)),
+        0
+      ) * 100
+    ) / 100;
     const finalIronedPacked = Math.round(filteredTableItems.reduce((s, r) => s + Number(r.finishedQty || 0), 0) * 100) / 100;
     const finalInSewingWip = Math.round(filteredTableItems.reduce((s, r) => s + Number(r.lineWipQty || 0), 0) * 100) / 100;
     const finalWashReadyOnLine = Math.round(
