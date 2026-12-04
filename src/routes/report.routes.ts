@@ -6,7 +6,7 @@ const router = Router();
 
 /**
  * Enterprise Reports & Analytics Endpoints
- * Protected by JWT authentication and role authorization (ADMIN, STAFF, CASHIER)
+ * Protected by JWT authentication and role authorization (ADMIN, STAFF, CASHIER, REP)
  */
 // Consolidated Master Audit Endpoints (Must precede /:module parameter)
 router.get(
@@ -41,14 +41,14 @@ router.get(
 router.get(
   '/:module/data',
   verifyToken,
-  requireRole('ADMIN', 'STAFF', 'CASHIER'),
+  requireRole('ADMIN', 'STAFF', 'CASHIER', 'REP'),
   reportController.getReportData
 );
 
 router.get(
   '/:module/pdf',
   verifyToken,
-  requireRole('ADMIN', 'STAFF', 'CASHIER'),
+  requireRole('ADMIN', 'STAFF', 'CASHIER', 'REP'),
   reportController.downloadReportPdf
 );
 

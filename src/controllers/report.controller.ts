@@ -15,6 +15,7 @@ const VALID_MODULES: ReportModule[] = [
   'audit',
   'cheques',
   'expenses',
+  'customers',
 ];
 
 /**
@@ -29,8 +30,28 @@ export async function getReportData(req: Request, res: Response): Promise<void> 
   }
 
   const userRole = String(req.user?.role || '').toUpperCase();
-  if (userRole === 'REP' && moduleParam !== 'sales') {
-    throw new HttpException(403, 'Forbidden: Representatives are strictly restricted to viewing their own sales reports.');
+  if (userRole === 'REP' && moduleParam !== 'sales' && moduleParam !== 'customers') {
+    throw new HttpException(403, 'Forbidden: Representatives are restricted to viewing sales and customer reports.');
+  }
+
+  if (moduleParam === 'customers') {
+    const queryRepId = req.query.repId || req.query.repUserId || req.query.userId;
+    const cleanRepId =
+      queryRepId && queryRepId !== 'all' && !isNaN(Number(queryRepId)) && Number(queryRepId) > 0
+        ? Number(queryRepId)
+        : undefined;
+    const report = await reportService.getCustomersReport({
+      search: req.query.search ? String(req.query.search) : undefined,
+      customerType: req.query.customerType ? String(req.query.customerType) : undefined,
+      dueStatus: req.query.dueStatus ? String(req.query.dueStatus) : undefined,
+      repId: cleanRepId,
+      sortBy: req.query.sortBy ? String(req.query.sortBy) : undefined,
+    });
+    res.status(200).json({
+      success: true,
+      data: report,
+    });
+    return;
   }
 
   const dateFilter = resolveDateFilter({
@@ -106,8 +127,34 @@ export async function downloadReportPdf(req: Request, res: Response): Promise<vo
   }
 
   const userRole = String(req.user?.role || '').toUpperCase();
-  if (userRole === 'REP' && moduleParam !== 'sales') {
-    throw new HttpException(403, 'Forbidden: Representatives are strictly restricted to downloading their own sales reports.');
+  if (userRole === 'REP' && moduleParam !== 'sales' && moduleParam !== 'customers') {
+    throw new HttpException(403, 'Forbidden: Representatives are restricted to downloading sales and customer reports.');
+  }
+
+  if (moduleParam === 'customers') {
+    const queryRepId = req.query.repId || req.query.repUserId || req.query.userId;
+    const cleanRepId =
+      queryRepId && queryRepId !== 'all' && !isNaN(Number(queryRepId)) && Number(queryRepId) > 0
+        ? Number(queryRepId)
+        : undefined;
+    const report = await reportService.getCustomersReport({
+      search: req.query.search ? String(req.query.search) : undefined,
+      customerType: req.query.customerType ? String(req.query.customerType) : undefined,
+      dueStatus: req.query.dueStatus ? String(req.query.dueStatus) : undefined,
+      repId: cleanRepId,
+      sortBy: req.query.sortBy ? String(req.query.sortBy) : undefined,
+    });
+    const pdfDoc = ReportPdfService.generate('customers', report, req.user);
+    const dateTag = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Colombo' });
+    const filename = `reliance-customers-due-report-${dateTag}.pdf`;
+
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+    res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+
+    pdfDoc.pipe(res);
+    pdfDoc.end();
+    return;
   }
 
   const dateFilter = resolveDateFilter({

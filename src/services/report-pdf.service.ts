@@ -73,6 +73,7 @@ const MODULE_TITLES: Record<ReportModule, string> = {
   audit: 'INVOICE MODIFICATIONS & AUDIT',
   cheques: 'CHEQUE LEDGER & REALIZATION FORECAST',
   expenses: 'EXPENSES & OPERATIONAL OUTFLOWS',
+  customers: 'CUSTOMER DIRECTORY & DUE REPORT',
 };
 
 /**
@@ -357,6 +358,16 @@ function getModuleColumns(module: ReportModule, stageFilter?: string): (ColumnDe
         { header: 'DESCRIPTION', width: 140.28, key: 'description', format: (v) => v || '-' },
         { header: 'AMOUNT', width: 80, align: 'right', key: 'amount', format: (v) => formatCurrency(v).replace('Rs. ', '') },
       ];
+
+    case 'customers':
+      return [
+        { header: '#', width: 24, align: 'center', key: 'rowIndex' },
+        { header: 'CUSTOMER NAME', width: 135, key: 'name' },
+        { header: 'MOBILE NO', width: 70, key: 'phone', format: (v) => v || '-' },
+        { header: 'ADDRESS / CITY', width: 156.28, key: 'fullAddress', format: (v) => v || '-' },
+        { header: 'DUE BILLS', width: 45, align: 'center', key: 'unpaidInvoicesCount', format: (v) => formatIntCount(Number(v || 0)) },
+        { header: 'DUE BALANCE (RS.)', width: 80, align: 'right', key: 'outstandingBalance', format: (v) => formatCurrency(v).replace('Rs. ', ''), sumKey: 'outstandingBalance' },
+      ];
   }
 }
 
@@ -501,6 +512,13 @@ function getModuleKpiCards(
       { label: 'PENDING RECEIVABLES', value: formatCurrency(sum.totalPendingAmount) },
       { label: 'REALIZED INFLOW', value: formatCurrency(sum.totalRealizedAmount) },
       { label: 'BOUNCED CHEQUES', value: `${sum.bounceCount || 0} (${formatCurrency(sum.totalBouncedAmount)})` }
+    );
+  } else if (module === 'customers') {
+    cards.push(
+      { label: 'TOTAL CUSTOMERS', value: String(sum.totalCustomers || 0) },
+      { label: 'ACCOUNTS WITH DUE', value: String(sum.customersWithDueCount || 0), subtext: `${sum.settledCustomersCount || 0} Settled` },
+      { label: 'TOTAL DUE BALANCE', value: formatCurrency(sum.totalOutstandingDue) },
+      { label: 'TOTAL BILLED VOLUME', value: formatCurrency(sum.totalBilledVolume) }
     );
   }
   return cards;
@@ -838,10 +856,15 @@ export class ReportPdfService {
       } else if (col.sumKey) {
         if (col.key === 'finishedQty' && col.header === 'FINISHING') {
           cellText = `Ironed: ${finIronSum.toLocaleString('en-LK')}\nPacked: ${finPackSum.toLocaleString('en-LK')}`;
+        } else if (col.key === 'outstandingBalance') {
+          const sumVal = rows.reduce((acc, r) => acc + (Number(r?.[col.sumKey!]) || 0), 0);
+          cellText = formatCurrency(sumVal).replace('Rs. ', '');
         } else {
           const sumVal = batchOnlyRows.reduce((acc, r) => acc + (Number(r?.[col.sumKey!]) || 0), 0);
           cellText = col.key === 'cutQtyYards' ? formatYardsNum(sumVal) : formatIntCount(sumVal);
         }
+      } else if (col.key === 'name') {
+        cellText = `${rows.length} Customers`;
       } else if (col.key === 'status') {
         cellText =
           finOnlyRows.length > 0
@@ -912,6 +935,19 @@ export class ReportPdfService {
       dateLabel = `${dateLabel} | Scope: ${scopeParts.join(' › ')}`;
     } else if (module === 'production' && activeStage && activeStage.toUpperCase() !== 'ALL STAGES' && activeStage.toUpperCase() !== 'ALL') {
       dateLabel = `${dateLabel} | Stage: ${activeStage}`;
+    } else if (module === 'customers') {
+      const f = reportData.filters || {};
+      const parts: string[] = [];
+      if (f.dueStatus && f.dueStatus !== 'ALL') {
+        parts.push(f.dueStatus === 'WITH_DUE' ? 'With Due Only' : 'Settled Only');
+      }
+      if (f.customerType && f.customerType !== 'ALL') {
+        parts.push(f.customerType);
+      }
+      if (f.search) {
+        parts.push(`Search: "${f.search}"`);
+      }
+      dateLabel = parts.length > 0 ? `Live Snapshot (${parts.join(' • ')})` : 'Live Customer Directory Snapshot';
     }
     const generatedTimestamp = formatReportTimestamp();
     const generatedBy = user?.name ? `${user.name} (${user.role || 'Staff'})` : 'System Administrator';
@@ -958,6 +994,12 @@ export class ReportPdfService {
         return tsB - tsA;
       });
     }
+    if (module === 'customers') {
+      rows = rows.map((r: any, idx: number) => ({
+        ...r,
+        rowIndex: idx + 1,
+      }));
+    }
     if (module === 'cheques') {
       rows = rows.map((r: any) => {
         const rawStatus = String(r.statusLabel || r.status || '').toUpperCase();
@@ -976,7 +1018,7 @@ export class ReportPdfService {
     const continuationTopY = () => 36;
     curY = this.drawTableRows(doc, columns, rows, curY, continuationTopY);
 
-    if (module === 'production' && rows.length > 0) {
+    if ((module === 'production' || module === 'customers') && rows.length > 0) {
       curY = this.drawTableTotalsRow(doc, columns, rows, curY, continuationTopY);
     }
 

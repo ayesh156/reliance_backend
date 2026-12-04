@@ -17,7 +17,32 @@ export type ReportModule =
   | 'suppliers'
   | 'audit'
   | 'cheques'
-  | 'expenses';
+  | 'expenses'
+  | 'customers';
+
+/**
+ * Rounds a numeric value cleanly to 2 decimal places to prevent floating-point drift.
+ */
+function round2(val: number): number {
+  return Math.round((Number(val) || 0) * 100) / 100;
+}
+
+/**
+ * Formats customer street address and city cleanly without duplicate city names or stray commas.
+ * Returns '-' when both address and city are empty.
+ */
+function formatCustomerFullAddress(address?: string | null, city?: string | null): string {
+  const cleanAddr = String(address || '').trim().replace(/,+$/, '').trim();
+  const cleanCity = String(city || '').trim().replace(/^,+|,+$/g, '').trim();
+
+  if (!cleanAddr && !cleanCity) return '-';
+  if (!cleanAddr) return cleanCity;
+  if (!cleanCity) return cleanAddr;
+  if (cleanAddr.toLowerCase().includes(cleanCity.toLowerCase())) {
+    return cleanAddr;
+  }
+  return `${cleanAddr}, ${cleanCity}`;
+}
 
 export interface DateFilterResult {
   startDate: Date;
@@ -2570,6 +2595,170 @@ export class ReportService {
   }
 
   /**
+   * 11. CUSTOMERS & DUE BALANCES REPORT
+   * Authoritative live directory with reconciled outstanding dues, billing volume,
+   * contact details, and server-side filtering/sorting.
+   */
+  async getCustomersReport(
+    filters: {
+      search?: string;
+      customerType?: string;
+      dueStatus?: string;
+      repId?: number;
+      sortBy?: string;
+    } = {}
+  ) {
+    const normType = String(filters.customerType || 'ALL').toUpperCase();
+    const normDueStatus = String(filters.dueStatus || 'ALL').toUpperCase();
+    const normSort = String(filters.sortBy || 'due_desc').toLowerCase();
+    const cleanSearch = String(filters.search || '').trim().toLowerCase();
+
+    const customers = await prisma.customer.findMany({
+      where: {
+        isActive: true,
+        ...(filters.repId ? { repId: Number(filters.repId) } : {}),
+        ...(normType === 'WHOLESALE' || normType === 'RETAIL' ? { type: normType } : {}),
+      },
+      select: {
+        id: true,
+        name: true,
+        type: true,
+        phone: true,
+        email: true,
+        address: true,
+        city: true,
+        nic: true,
+        creditLimit: true,
+        outstandingBalance: true,
+        createdAt: true,
+        rep: {
+          select: { id: true, name: true },
+        },
+        orders: {
+          where: { status: { not: 'CANCELLED' } },
+          select: {
+            id: true,
+            totalAmount: true,
+            paidAmount: true,
+            isReturnBill: true,
+            createdAt: true,
+          },
+          orderBy: { createdAt: 'desc' },
+        },
+      },
+    });
+
+    // Reconcile live due balances consistently with CustomerService.getCustomers
+    let mapped = customers.map((c) => {
+      const liveDebt = c.orders.reduce(
+        (sum, o) => sum + Math.max(0, (Number(o.totalAmount) || 0) - (Number(o.paidAmount) || 0)),
+        0
+      );
+      const reconciledDebt = round2(liveDebt);
+      const storedBal = round2(Number(c.outstandingBalance) || 0);
+      const liveDueBalance = round2(Math.max(storedBal, reconciledDebt));
+
+      const totalBilled = round2(
+        c.orders.reduce((sum, o) => {
+          const amt = Number(o.totalAmount) || 0;
+          return !o.isReturnBill && amt > 0 ? sum + amt : sum;
+        }, 0)
+      );
+
+      const totalInvoices = c.orders.length;
+      const unpaidInvoicesCount = c.orders.filter(
+        (o) => (Number(o.totalAmount) || 0) - (Number(o.paidAmount) || 0) > 0.01
+      ).length;
+
+      const fullAddress = formatCustomerFullAddress(c.address, c.city);
+      const lastOrderDate = c.orders.length > 0 ? c.orders[0].createdAt : null;
+
+      return {
+        id: c.id,
+        name: c.name,
+        type: c.type,
+        phone: c.phone || '-',
+        address: c.address || '',
+        city: c.city || '',
+        fullAddress,
+        nic: c.nic || '',
+        repName: c.rep?.name || '-',
+        creditLimit: round2(Number(c.creditLimit) || 0),
+        totalInvoices,
+        unpaidInvoicesCount,
+        totalBilled,
+        outstandingBalance: liveDueBalance,
+        lastOrderDate,
+        createdAt: c.createdAt,
+      };
+    });
+
+    // Apply dueStatus filter
+    if (normDueStatus === 'WITH_DUE') {
+      mapped = mapped.filter((c) => c.outstandingBalance > 0);
+    } else if (normDueStatus === 'SETTLED') {
+      mapped = mapped.filter((c) => c.outstandingBalance <= 0);
+    }
+
+    // Apply case-insensitive search filter across name, phone, address, city, nic
+    if (cleanSearch) {
+      mapped = mapped.filter((c) =>
+        [c.name, c.phone, c.address, c.city, c.fullAddress, c.nic]
+          .filter(Boolean)
+          .some((field) => String(field).toLowerCase().includes(cleanSearch))
+      );
+    }
+
+    // Sort according to sortBy preference (default: highest due first, then name ASC)
+    mapped.sort((a, b) => {
+      if (normSort === 'due_asc') {
+        if (a.outstandingBalance !== b.outstandingBalance) {
+          return a.outstandingBalance - b.outstandingBalance;
+        }
+        return a.name.localeCompare(b.name);
+      }
+      if (normSort === 'name_asc') {
+        return a.name.localeCompare(b.name);
+      }
+      if (normSort === 'billed_desc') {
+        if (b.totalBilled !== a.totalBilled) {
+          return b.totalBilled - a.totalBilled;
+        }
+        return a.name.localeCompare(b.name);
+      }
+      // Default: 'due_desc'
+      if (b.outstandingBalance !== a.outstandingBalance) {
+        return b.outstandingBalance - a.outstandingBalance;
+      }
+      return a.name.localeCompare(b.name);
+    });
+
+    const summary = {
+      totalCustomers: mapped.length,
+      wholesaleCount: mapped.filter((c) => c.type === 'WHOLESALE').length,
+      retailCount: mapped.filter((c) => c.type === 'RETAIL').length,
+      customersWithDueCount: mapped.filter((c) => c.outstandingBalance > 0).length,
+      settledCustomersCount: mapped.filter((c) => c.outstandingBalance <= 0).length,
+      totalOutstandingDue: round2(mapped.reduce((sum, c) => sum + c.outstandingBalance, 0)),
+      totalCreditLimit: round2(mapped.reduce((sum, c) => sum + c.creditLimit, 0)),
+      totalBilledVolume: round2(mapped.reduce((sum, c) => sum + c.totalBilled, 0)),
+    };
+
+    return {
+      module: 'customers' as const,
+      filters: {
+        search: filters.search || '',
+        customerType: normType,
+        dueStatus: normDueStatus,
+        repId: filters.repId || null,
+        sortBy: normSort,
+      },
+      summary,
+      tableItems: mapped,
+    };
+  }
+
+  /**
    * Router Dispatcher: Delegates to domain-specific analytical aggregation service
    */
   async getReportData(
@@ -2602,6 +2791,8 @@ export class ReportService {
         return this.getChequesReport(filter, repUserId);
       case 'expenses':
         return this.getExpensesReport(filter, categoryId, subCategoryId);
+      case 'customers':
+        return this.getCustomersReport({ repId: repUserId });
       default:
         throw new HttpException(400, `Unsupported report domain module: ${module}`);
     }
