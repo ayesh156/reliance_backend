@@ -154,9 +154,13 @@ export class CustomerStatementPdfService {
   ): InstanceType<typeof PDFDocument> {
     const doc = new PDFDocument({
       size: 'A4',
-      margin: 0,
+      margin: 36,
       bufferPages: true,
     });
+
+    // Strict vertical pagination bounds: 20pt breathing room above the bottom page-number bar
+    const PAGE_TOP = 36;
+    const PAGE_BOTTOM = doc.page.height - 56;
 
     const currentDate = new Date().toISOString().split('T')[0];
     const totalDue = Number(customer.outstandingBalance || 0);
@@ -360,31 +364,46 @@ export class CustomerStatementPdfService {
         due: startX + colWidths.num + colWidths.inv + colWidths.date + colWidths.type + colWidths.total + colWidths.paid,
       };
 
-      doc.moveTo(startX, tableTop).lineTo(rightMargin, tableTop).lineWidth(1).strokeColor('#000000').stroke();
+      const drawInvoicesHeader = (y: number): number => {
+        doc.moveTo(startX, y).lineTo(rightMargin, y).lineWidth(1).strokeColor('#000000').stroke();
+        doc.fontSize(7.5).font('Helvetica-Bold').fillColor('#000000');
+        const thY = y + 5;
+        doc.text('#', colX.num, thY, { width: colWidths.num, align: 'center', lineBreak: false });
+        doc.text('INVOICE NO', colX.inv + 2, thY, { width: colWidths.inv - 2, align: 'left', lineBreak: false });
+        doc.text('DATE', colX.date + 2, thY, { width: colWidths.date - 2, align: 'left', lineBreak: false });
+        doc.text('BILL TYPE', colX.type + 2, thY, { width: colWidths.type - 2, align: 'left', lineBreak: false });
+        doc.text('BILL TOTAL', colX.total, thY, { width: colWidths.total - 4, align: 'right', lineBreak: false });
+        doc.text('PAID', colX.paid, thY, { width: colWidths.paid - 4, align: 'right', lineBreak: false });
+        doc.text('DUE AMOUNT', colX.due, thY, { width: colWidths.due - 3, align: 'right', lineBreak: false });
+        doc.moveTo(startX, y + 16).lineTo(rightMargin, y + 16).lineWidth(1).strokeColor('#000000').stroke();
+        return y + 21;
+      };
 
-      doc.fontSize(7.5).font('Helvetica-Bold').fillColor('#000000');
-      const thY = tableTop + 5;
-      doc.text('#', colX.num, thY, { width: colWidths.num, align: 'center', lineBreak: false });
-      doc.text('INVOICE NO', colX.inv + 2, thY, { width: colWidths.inv - 2, align: 'left', lineBreak: false });
-      doc.text('DATE', colX.date + 2, thY, { width: colWidths.date - 2, align: 'left', lineBreak: false });
-      doc.text('BILL TYPE', colX.type + 2, thY, { width: colWidths.type - 2, align: 'left', lineBreak: false });
-      doc.text('BILL TOTAL', colX.total, thY, { width: colWidths.total - 4, align: 'right', lineBreak: false });
-      doc.text('PAID', colX.paid, thY, { width: colWidths.paid - 4, align: 'right', lineBreak: false });
-      doc.text('DUE AMOUNT', colX.due, thY, { width: colWidths.due - 3, align: 'right', lineBreak: false });
+      let curY = drawInvoicesHeader(tableTop);
 
-      doc.moveTo(startX, tableTop + 16).lineTo(rightMargin, tableTop + 16).lineWidth(1).strokeColor('#000000').stroke();
-
-      let curY = tableTop + 21;
+      /**
+       * Centralized explicit pagination guard for Customer Statement PDF.
+       * Prevents PDFKit implicit auto-pagination by checking `neededHeight` against `PAGE_BOTTOM`.
+       */
+      const ensureSpace = (neededHeight: number, onNewPage?: () => void): number => {
+        if (curY + neededHeight > PAGE_BOTTOM) {
+          doc.addPage();
+          curY = PAGE_TOP;
+          if (onNewPage) {
+            onNewPage();
+          }
+        }
+        return curY;
+      };
 
       if (dueBills.length === 0) {
         doc.fontSize(8).font('Helvetica').fillColor('#555555').text('No recorded invoices found for this customer.', startX, curY + 6, { width: pageWidth, align: 'center' });
         curY += 25;
       } else {
         dueBills.forEach((bill: any, idx: number) => {
-          if (curY > 700) {
-            doc.addPage();
-            curY = 45;
-          }
+          curY = ensureSpace(18, () => {
+            curY = drawInvoicesHeader(curY);
+          });
 
           const invNo = bill.invoiceNumber || `INV${bill.orderId || bill.id}`;
           const rawDate = bill.createdAt || bill.date;
@@ -424,10 +443,6 @@ export class CustomerStatementPdfService {
 
           if (paymentsList.length > 0) {
             paymentsList.forEach((p: any) => {
-              if (curY > 715) {
-                doc.addPage();
-                curY = 45;
-              }
               const pRawDate = p.createdAt || p.paidAt || p.date || p.paymentDate;
               let pDateStr = '-';
               if (pRawDate) {
@@ -487,7 +502,7 @@ export class CustomerStatementPdfService {
                 paymentText = `• Return Credit: ${pDateStr}${refText} | Applied to Bill: Rs. ${pAmt}`;
                 doc.fontSize(6.8).font('Helvetica-BoldOblique').fillColor('#6b21a8');
               } else if (pMethod === 'CHEQUE') {
-                const cleanChqNum = chqNum.replace(/^(?:Chq|Cheque)\s*#?/i, '').replace(/^#+/, '').trim();
+                const cleanChqNum = chqNum.replace(/^(?:(?:Chq|Cheque)\s*#?\s*)+/i, '').replace(/^#+/, '').trim();
                 const chqNumStr = cleanChqNum ? `Chq #${cleanChqNum}` : 'Cheque';
                 const bankStr = bnkName ? ` (${bnkName})` : '';
                 const matStr = matDate ? ` | Mat: ${matDate}` : '';
@@ -503,11 +518,15 @@ export class CustomerStatementPdfService {
               }
 
               const subTextHeight = doc.heightOfString(paymentText, { width: subLineWidth });
+              const subRowHeight = Math.max(10, Math.ceil(subTextHeight) + 2);
+              curY = ensureSpace(subRowHeight, () => {
+                curY = drawInvoicesHeader(curY);
+              });
               doc.text(paymentText, colX.inv + 10, curY, {
                 width: subLineWidth,
                 lineBreak: true,
               });
-              curY += Math.max(10, Math.ceil(subTextHeight) + 2);
+              curY += subRowHeight;
             });
           }
 
@@ -522,10 +541,7 @@ export class CustomerStatementPdfService {
         : (customer.returnBills || (dueBills as any)?.returnBills || []);
 
       if (rawReturnBills.length > 0) {
-        if (curY > 580) {
-          doc.addPage();
-          curY = 45;
-        }
+        curY = ensureSpace(60);
 
         curY += 8;
         doc.fontSize(8.5).font('Helvetica-Bold').fillColor('#000000').text('RECENT RETURN BILLS & CREDIT NOTES', startX, curY, { characterSpacing: 0.5 });
@@ -540,24 +556,25 @@ export class CustomerStatementPdfService {
           value: startX + retColWidths.num + retColWidths.inv + retColWidths.date + retColWidths.ref,
         };
 
-        doc.moveTo(startX, curY).lineTo(rightMargin, curY).lineWidth(1).strokeColor('#000000').stroke();
-        const retThY = curY + 4;
-        doc.fontSize(7.5).font('Helvetica-Bold').fillColor('#000000');
-        doc.text('#', retColX.num, retThY, { width: retColWidths.num, align: 'center', lineBreak: false });
-        doc.text('INVOICE NO', retColX.inv + 2, retThY, { width: retColWidths.inv - 2, align: 'left', lineBreak: false });
-        doc.text('DATE', retColX.date + 2, retThY, { width: retColWidths.date - 2, align: 'left', lineBreak: false });
-        doc.text('OFFSET ALLOCATION', retColX.ref + 2, retThY, { width: retColWidths.ref - 2, align: 'left', lineBreak: false });
-        doc.text('RETURN VALUE', retColX.value, retThY, { width: retColWidths.value - 3, align: 'right', lineBreak: false });
+        const drawReturnBillsHeader = (y: number): number => {
+          doc.moveTo(startX, y).lineTo(rightMargin, y).lineWidth(1).strokeColor('#000000').stroke();
+          const retThY = y + 4;
+          doc.fontSize(7.5).font('Helvetica-Bold').fillColor('#000000');
+          doc.text('#', retColX.num, retThY, { width: retColWidths.num, align: 'center', lineBreak: false });
+          doc.text('INVOICE NO', retColX.inv + 2, retThY, { width: retColWidths.inv - 2, align: 'left', lineBreak: false });
+          doc.text('DATE', retColX.date + 2, retThY, { width: retColWidths.date - 2, align: 'left', lineBreak: false });
+          doc.text('OFFSET ALLOCATION', retColX.ref + 2, retThY, { width: retColWidths.ref - 2, align: 'left', lineBreak: false });
+          doc.text('RETURN VALUE', retColX.value, retThY, { width: retColWidths.value - 3, align: 'right', lineBreak: false });
+          doc.moveTo(startX, y + 15).lineTo(rightMargin, y + 15).lineWidth(1).strokeColor('#000000').stroke();
+          return y + 19;
+        };
 
-        curY += 15;
-        doc.moveTo(startX, curY).lineTo(rightMargin, curY).lineWidth(1).strokeColor('#000000').stroke();
-        curY += 4;
+        curY = drawReturnBillsHeader(curY);
 
         rawReturnBills.forEach((rb: any, idx: number) => {
-          if (curY > 690) {
-            doc.addPage();
-            curY = 45;
-          }
+          curY = ensureSpace(16, () => {
+            curY = drawReturnBillsHeader(curY);
+          });
 
           const invNum = rb.invoiceNumber || `INV${rb.id || idx + 1}`;
           const rawDate = rb.createdAt || rb.date;
@@ -588,10 +605,7 @@ export class CustomerStatementPdfService {
       }
 
       // ── Distinct Old vs. New Balance Reconciliation Section ──
-      if (curY > 580) {
-        doc.addPage();
-        curY = 45;
-      }
+      curY = ensureSpace(104);
 
       curY += 8;
       const balBoxWidth = 320;
@@ -641,10 +655,7 @@ export class CustomerStatementPdfService {
 
       // ── 4. Grouped Pending Cheques in Hand Table (When Present) ──
       if (cheques.length > 0) {
-        if (curY > 590) {
-          doc.addPage();
-          curY = 45;
-        }
+        curY = ensureSpace(60);
 
         curY += 6;
         doc.fontSize(8.5).font('Helvetica-Bold').fillColor('#000000').text('PENDING / UNCLEARED CHEQUES IN HAND', startX, curY, { characterSpacing: 0.5 });
@@ -659,25 +670,22 @@ export class CustomerStatementPdfService {
           amount: startX + chqColWidths.num + chqColWidths.chq + chqColWidths.bank + chqColWidths.date,
         };
 
-        doc.moveTo(startX, curY).lineTo(rightMargin, curY).lineWidth(1).strokeColor('#000000').stroke();
-        const chqThY = curY + 4;
-        doc.fontSize(7.5).font('Helvetica-Bold').fillColor('#000000');
-        doc.text('#', chqColX.num, chqThY, { width: chqColWidths.num, align: 'center', lineBreak: false });
-        doc.text('CHEQUE NO & INVOICES', chqColX.chq + 2, chqThY, { width: chqColWidths.chq - 2, align: 'left', lineBreak: false });
-        doc.text('BANK', chqColX.bank + 2, chqThY, { width: chqColWidths.bank - 2, align: 'left', lineBreak: false });
-        doc.text('REALIZATION DATE', chqColX.date + 2, chqThY, { width: chqColWidths.date - 2, align: 'left', lineBreak: false });
-        doc.text('AMOUNT', chqColX.amount, chqThY, { width: chqColWidths.amount - 3, align: 'right', lineBreak: false });
+        const drawChequesHeader = (y: number): number => {
+          doc.moveTo(startX, y).lineTo(rightMargin, y).lineWidth(1).strokeColor('#000000').stroke();
+          const chqThY = y + 4;
+          doc.fontSize(7.5).font('Helvetica-Bold').fillColor('#000000');
+          doc.text('#', chqColX.num, chqThY, { width: chqColWidths.num, align: 'center', lineBreak: false });
+          doc.text('CHEQUE NO & INVOICES', chqColX.chq + 2, chqThY, { width: chqColWidths.chq - 2, align: 'left', lineBreak: false });
+          doc.text('BANK', chqColX.bank + 2, chqThY, { width: chqColWidths.bank - 2, align: 'left', lineBreak: false });
+          doc.text('REALIZATION DATE', chqColX.date + 2, chqThY, { width: chqColWidths.date - 2, align: 'left', lineBreak: false });
+          doc.text('AMOUNT', chqColX.amount, chqThY, { width: chqColWidths.amount - 3, align: 'right', lineBreak: false });
+          doc.moveTo(startX, y + 15).lineTo(rightMargin, y + 15).lineWidth(1).strokeColor('#000000').stroke();
+          return y + 19;
+        };
 
-        curY += 15;
-        doc.moveTo(startX, curY).lineTo(rightMargin, curY).lineWidth(1).strokeColor('#000000').stroke();
-        curY += 4;
+        curY = drawChequesHeader(curY);
 
         cheques.forEach((chq: any, idx: number) => {
-          if (curY > 690) {
-            doc.addPage();
-            curY = 45;
-          }
-
           const chqNum = chq.chequeNumber || '-';
           const invsJoined = chq.invoiceNumbers && chq.invoiceNumbers.length > 0
             ? chq.invoiceNumbers.join(', ')
@@ -689,13 +697,16 @@ export class CustomerStatementPdfService {
           const rDate = chq.realizeDate || '-';
           const amt = Number(chq.amount || 0);
 
-          // Dynamically compute row height to avoid text overlapping or line clipping on multi-line cheque details
-          const textHeight = Math.max(
-            doc.heightOfString(chqDisplay, { width: chqColWidths.chq - 4 }),
-            doc.heightOfString(bank, { width: chqColWidths.bank - 4 }),
-            10
-          );
-          const rowHeight = textHeight + 6;
+          // Dynamically compute row height BEFORE drawing so multi-line cheque details never trigger implicit pagination
+          doc.fontSize(7.5).font('Helvetica-Bold');
+          const chqH = doc.heightOfString(chqDisplay, { width: chqColWidths.chq - 4 });
+          doc.fontSize(7.5).font('Helvetica');
+          const bankH = doc.heightOfString(bank, { width: chqColWidths.bank - 4 });
+          const rowHeight = Math.max(chqH, bankH, 10) + 6;
+
+          curY = ensureSpace(rowHeight, () => {
+            curY = drawChequesHeader(curY);
+          });
 
           doc.fontSize(7.5).font('Helvetica-Bold').fillColor('#444444').text(String(idx + 1), chqColX.num, curY, { width: chqColWidths.num, align: 'center' });
           doc.font('Helvetica-Bold').fillColor('#000000').text(chqDisplay, chqColX.chq + 2, curY, { width: chqColWidths.chq - 2 });
@@ -708,6 +719,7 @@ export class CustomerStatementPdfService {
         });
 
         // Total In-Hand Cheques Summary Row
+        curY = ensureSpace(32);
         curY += 5;
         const totalChequesAmt = cheques.reduce((acc: number, c: any) => acc + Number(c.amount || 0), 0);
         const chqSumX = rightMargin - 220;
@@ -723,27 +735,47 @@ export class CustomerStatementPdfService {
         curY += 10;
       }
 
-      // ── 5. Distinct Signature Blocks & Pinned Footer ──
-      const sigY = 745;
+      // ── 5. Atomic Keep-Together Signature Blocks & Footer ──
+      const signatureAndFooterHeight = 88;
+      curY = ensureSpace(signatureAndFooterHeight);
+      const sigY = Math.max(curY + 22, PAGE_BOTTOM - 66);
       const sigBoxWidth = 180;
       const custSigX = startX + 15;
       const repSigX = rightMargin - sigBoxWidth - 15;
 
       // Customer Signature Block (with dotted line above)
       doc.moveTo(custSigX, sigY).lineTo(custSigX + sigBoxWidth, sigY).lineWidth(1).strokeColor('#000000').dash(2, { space: 2 }).stroke().undash();
-      doc.fontSize(8).font('Helvetica-Bold').fillColor('#000000').text('Customer Signature', custSigX, sigY + 5, { width: sigBoxWidth, align: 'center', characterSpacing: 0.5 });
-      doc.fontSize(6.8).font('Helvetica').fillColor('#555555').text('Goods & statement received in good order', custSigX, sigY + 15, { width: sigBoxWidth, align: 'center' });
+      doc.fontSize(8).font('Helvetica-Bold').fillColor('#000000').text('Customer Signature', custSigX, sigY + 5, { width: sigBoxWidth, align: 'center', characterSpacing: 0.5, lineBreak: false });
+      doc.fontSize(6.8).font('Helvetica').fillColor('#555555').text('Goods & statement received in good order', custSigX, sigY + 15, { width: sigBoxWidth, align: 'center', lineBreak: false });
 
       // Authorized Rep Signature Block (with dotted line above)
       doc.moveTo(repSigX, sigY).lineTo(repSigX + sigBoxWidth, sigY).lineWidth(1).strokeColor('#000000').dash(2, { space: 2 }).stroke().undash();
-      doc.fontSize(8).font('Helvetica-Bold').fillColor('#000000').text('Authorized Rep Signature', repSigX, sigY + 5, { width: sigBoxWidth, align: 'center', characterSpacing: 0.5 });
-      doc.fontSize(6.8).font('Helvetica').fillColor('#555555').text('Reliance Sales / Credit Representative', repSigX, sigY + 15, { width: sigBoxWidth, align: 'center' });
+      doc.fontSize(8).font('Helvetica-Bold').fillColor('#000000').text('Authorized Rep Signature', repSigX, sigY + 5, { width: sigBoxWidth, align: 'center', characterSpacing: 0.5, lineBreak: false });
+      doc.fontSize(6.8).font('Helvetica').fillColor('#555555').text('Reliance Sales / Credit Representative', repSigX, sigY + 15, { width: sigBoxWidth, align: 'center', lineBreak: false });
 
       // Legal & Credit Management Division Footer
-      const footerLineY = 780;
+      const footerLineY = sigY + 36;
       doc.moveTo(startX, footerLineY).lineTo(rightMargin, footerLineY).lineWidth(0.75).strokeColor('#000000').stroke();
       doc.fontSize(7.5).font('Helvetica-Bold').fillColor('#000000').text('RELIANCE CLOTHING - CREDIT MANAGEMENT DIVISION', startX, footerLineY + 6, { width: pageWidth, align: 'center', characterSpacing: 0.8, lineBreak: false });
       doc.fontSize(6.8).font('Helvetica').fillColor('#444444').text('Please verify all listed invoice dues. For settlement receipts, contact our finance hotline: 041-2268739.', startX, footerLineY + 16, { width: pageWidth, align: 'center', lineBreak: false });
+
+      // Two-pass Page X of Y numbering
+      const range = doc.bufferedPageRange();
+      for (let i = 0; i < range.count; i++) {
+        doc.switchToPage(range.start + i);
+        const prevBottomMargin = doc.page.margins.bottom;
+        doc.page.margins.bottom = 0;
+        doc
+          .fontSize(7.5)
+          .font('Helvetica')
+          .fillColor('#666666')
+          .text(`Page ${i + 1} of ${range.count}`, startX, doc.page.height - 24, {
+            width: pageWidth,
+            align: 'right',
+            lineBreak: false,
+          });
+        doc.page.margins.bottom = prevBottomMargin;
+      }
 
     return doc;
   }

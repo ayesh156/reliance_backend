@@ -72,9 +72,13 @@ export class SalesOrderPdfService {
     // A4 Portrait: 595.28 x 841.89 pt
     const doc = new PDFDocument({
       size: 'A4',
-      margin: 0,
+      margin: 36,
       bufferPages: true,
     });
+
+    // Strict vertical pagination bounds: 20pt breathing room above the bottom page-number bar
+    const PAGE_TOP = 36;
+    const PAGE_BOTTOM = doc.page.height - 56;
 
     const orderNo = order.orderNumber || `ORD-${String(order.id || Date.now()).padStart(4, '0')}`;
     const dateStr = formatPdfDate(order.createdAt);
@@ -199,22 +203,36 @@ export class SalesOrderPdfService {
       amt: startX + colWidths.image + colWidths.num + colWidths.style + colWidths.desc + colWidths.price + colWidths.qty,
     };
 
-    // Table Header Borders
-    doc.moveTo(startX, tableTop).lineTo(rightMargin, tableTop).lineWidth(1.2).strokeColor('#000000').stroke();
+    const drawOrderTableHeader = (y: number): number => {
+      doc.moveTo(startX, y).lineTo(rightMargin, y).lineWidth(1.2).strokeColor('#000000').stroke();
+      doc.fontSize(8).font('Helvetica-Bold').fillColor('#000000');
+      const thY = y + 6;
+      doc.text('PHOTO', colX.image, thY, { width: colWidths.image, align: 'center', lineBreak: false });
+      doc.text('#', colX.num, thY, { width: colWidths.num, align: 'center', lineBreak: false });
+      doc.text('STYLE NO', colX.style + 3, thY, { width: colWidths.style - 3, align: 'left', lineBreak: false });
+      doc.text('ITEM DESCRIPTION', colX.desc + 3, thY, { width: colWidths.desc - 3, align: 'left', lineBreak: false });
+      doc.text('UNIT PRICE', colX.price, thY, { width: colWidths.price - 4, align: 'right', lineBreak: false });
+      doc.text('QTY', colX.qty, thY, { width: colWidths.qty, align: 'center', lineBreak: false });
+      doc.text('AMOUNT', colX.amt, thY, { width: colWidths.amt - 3, align: 'right', lineBreak: false });
+      doc.moveTo(startX, y + 18).lineTo(rightMargin, y + 18).lineWidth(1.2).strokeColor('#000000').stroke();
+      return y + 24;
+    };
 
-    doc.fontSize(8).font('Helvetica-Bold').fillColor('#000000');
-    const thY = tableTop + 6;
-    doc.text('PHOTO', colX.image, thY, { width: colWidths.image, align: 'center', lineBreak: false });
-    doc.text('#', colX.num, thY, { width: colWidths.num, align: 'center', lineBreak: false });
-    doc.text('STYLE NO', colX.style + 3, thY, { width: colWidths.style - 3, align: 'left', lineBreak: false });
-    doc.text('ITEM DESCRIPTION', colX.desc + 3, thY, { width: colWidths.desc - 3, align: 'left', lineBreak: false });
-    doc.text('UNIT PRICE', colX.price, thY, { width: colWidths.price - 4, align: 'right', lineBreak: false });
-    doc.text('QTY', colX.qty, thY, { width: colWidths.qty, align: 'center', lineBreak: false });
-    doc.text('AMOUNT', colX.amt, thY, { width: colWidths.amt - 3, align: 'right', lineBreak: false });
+    let curY = drawOrderTableHeader(tableTop);
 
-    doc.moveTo(startX, tableTop + 18).lineTo(rightMargin, tableTop + 18).lineWidth(1.2).strokeColor('#000000').stroke();
-
-    let curY = tableTop + 24;
+    /**
+     * Centralized explicit pagination guard for Sales Order PDF.
+     */
+    const ensureSpace = (neededHeight: number, onNewPage?: () => void): number => {
+      if (curY + neededHeight > PAGE_BOTTOM) {
+        doc.addPage();
+        curY = PAGE_TOP;
+        if (onNewPage) {
+          onNewPage();
+        }
+      }
+      return curY;
+    };
 
     const items = Array.isArray(order.items) ? order.items : [];
 
@@ -244,23 +262,9 @@ export class SalesOrderPdfService {
       const rowHeight = Math.max(48, totalDescHeight + 12);
 
       // Page break check (calibrated for taller rows)
-      if (curY + rowHeight > 750) {
-        doc.addPage();
-        curY = 50;
-
-        // Re-draw table header on new page
-        doc.moveTo(startX, curY).lineTo(rightMargin, curY).lineWidth(1.2).strokeColor('#000000').stroke();
-        doc.fontSize(8).font('Helvetica-Bold').fillColor('#000000');
-        doc.text('PHOTO', colX.image, curY + 6, { width: colWidths.image, align: 'center', lineBreak: false });
-        doc.text('#', colX.num, curY + 6, { width: colWidths.num, align: 'center', lineBreak: false });
-        doc.text('STYLE NO', colX.style + 3, curY + 6, { width: colWidths.style - 3, align: 'left', lineBreak: false });
-        doc.text('ITEM DESCRIPTION', colX.desc + 3, curY + 6, { width: colWidths.desc - 3, align: 'left', lineBreak: false });
-        doc.text('UNIT PRICE', colX.price, curY + 6, { width: colWidths.price - 4, align: 'right', lineBreak: false });
-        doc.text('QTY', colX.qty, curY + 6, { width: colWidths.qty, align: 'center', lineBreak: false });
-        doc.text('AMOUNT', colX.amt, curY + 6, { width: colWidths.amt - 3, align: 'right', lineBreak: false });
-        doc.moveTo(startX, curY + 18).lineTo(rightMargin, curY + 18).lineWidth(1.2).strokeColor('#000000').stroke();
-        curY += 24;
-      }
+      curY = ensureSpace(rowHeight, () => {
+        curY = drawOrderTableHeader(curY);
+      });
 
       // ── CRITICAL: RENDER ENLARGED PRODUCT IMAGE IN FIRST COLUMN ──
       const imgSource = resolveImageSource(
@@ -348,23 +352,21 @@ export class SalesOrderPdfService {
     // ── 4. FINANCIAL SUMMARY SECTION ──
     const summaryWidth = 210;
     const summaryX = rightMargin - summaryWidth;
-    let sumY = curY + 6;
+    curY += 6;
 
     // Check if summary block has enough vertical space on the current page
-    if (sumY + 70 > 760) {
-      doc.addPage();
-      sumY = 50;
-    }
+    curY = ensureSpace(75);
 
-    doc.moveTo(summaryX, sumY).lineTo(rightMargin, sumY).lineWidth(0.8).strokeColor('#000000').stroke();
+    doc.moveTo(summaryX, curY).lineTo(rightMargin, curY).lineWidth(0.8).strokeColor('#000000').stroke();
 
     const renderSummaryRow = (label: string, value: string, isBold: boolean = false, isAccent: boolean = false) => {
-      sumY += 6;
+      curY = ensureSpace(18);
+      curY += 6;
       doc.fontSize(8.5).font(isBold ? 'Helvetica-Bold' : 'Helvetica').fillColor(isAccent ? '#000000' : '#444444')
-        .text(label, summaryX, sumY, { width: 100, align: 'left' });
+        .text(label, summaryX, curY, { width: 100, align: 'left' });
       doc.fontSize(9).font(isBold ? 'Helvetica-Bold' : 'Helvetica').fillColor(isAccent ? '#000000' : '#111111')
-        .text(value, summaryX + 100, sumY, { width: summaryWidth - 100, align: 'right' });
-      sumY += 12;
+        .text(value, summaryX + 100, curY, { width: summaryWidth - 100, align: 'right' });
+      curY += 12;
     };
 
     renderSummaryRow('SUBTOTAL:', `Rs. ${subtotalVal.toLocaleString('en-LK', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`);
@@ -373,21 +375,16 @@ export class SalesOrderPdfService {
       renderSummaryRow('DISCOUNT:', `- Rs. ${discountVal.toLocaleString('en-LK', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`);
     }
 
-    doc.moveTo(summaryX, sumY + 2).lineTo(rightMargin, sumY + 2).lineWidth(1.2).strokeColor('#000000').stroke();
-    sumY += 4;
+    curY = ensureSpace(24);
+    doc.moveTo(summaryX, curY + 2).lineTo(rightMargin, curY + 2).lineWidth(1.2).strokeColor('#000000').stroke();
+    curY += 4;
     renderSummaryRow('ORDER TOTAL:', `Rs. ${totalVal.toLocaleString('en-LK', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`, true, true);
-    doc.moveTo(summaryX, sumY).lineTo(rightMargin, sumY).lineWidth(1.2).strokeColor('#000000').stroke();
+    doc.moveTo(summaryX, curY).lineTo(rightMargin, curY).lineWidth(1.2).strokeColor('#000000').stroke();
 
-    // ── 5. DYNAMIC PAGINATION: ACCEPTANCE & SIGNATURE BLOCK ──
-    // Place signature lines with a clear vertical gap directly above signatures (min 50pt).
-    // If remaining space on the page cannot fit signatures and footer, cleanly carry over to next page.
-    let sigY = sumY + 50;
-    if (sigY + 75 > 740) {
-      doc.addPage();
-      sigY = 100; // Generous margin when carried over to a new page
-    } else {
-      sigY = Math.max(sigY, 715);
-    }
+    // ── 5. ATOMIC KEEP-TOGETHER ACCEPTANCE & SIGNATURE BLOCK ──
+    const signatureAndFooterHeight = 92;
+    curY = ensureSpace(signatureAndFooterHeight);
+    const sigY = Math.max(curY + 22, PAGE_BOTTOM - 70);
 
     const sigWidth = 95;
     const sigGap = (pageWidth - sigWidth * 4) / 3;
@@ -400,13 +397,30 @@ export class SalesOrderPdfService {
     });
 
     // ── 6. STANDARD INVOICE FOOTER TEXT ──
-    // Generous vertical gap below signatures (min 45pt) and ample breathing room below footer text
-    const footerLineY = Math.max(sigY + 45, 770);
+    const footerLineY = sigY + 38;
     doc.moveTo(startX, footerLineY).lineTo(rightMargin, footerLineY).lineWidth(0.75).strokeColor('#000000').stroke();
     doc.fontSize(8.5).font('Helvetica-Bold').fillColor('#000000')
       .text('THANK YOU FOR YOUR BUSINESS', startX, footerLineY + 8, { width: pageWidth, align: 'center', characterSpacing: 1.1, lineBreak: false });
     doc.fontSize(7.5).font('Helvetica').fillColor('#222222')
       .text('Notice: This booking order is subject to central warehouse inventory confirmation. Returns and exchanges are valid only with original document.', startX, footerLineY + 20, { width: pageWidth, align: 'center', lineBreak: false });
+
+    // Two-pass Page X of Y numbering
+    const range = doc.bufferedPageRange();
+    for (let i = 0; i < range.count; i++) {
+      doc.switchToPage(range.start + i);
+      const prevBottomMargin = doc.page.margins.bottom;
+      doc.page.margins.bottom = 0;
+      doc
+        .fontSize(7.5)
+        .font('Helvetica')
+        .fillColor('#666666')
+        .text(`Page ${i + 1} of ${range.count}`, startX, doc.page.height - 24, {
+          width: pageWidth,
+          align: 'right',
+          lineBreak: false,
+        });
+      doc.page.margins.bottom = prevBottomMargin;
+    }
 
     return doc;
   }

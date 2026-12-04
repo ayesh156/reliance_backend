@@ -17,6 +17,17 @@ function formatPdfReturnDate(dateInput: string | Date | undefined | null): strin
 }
 const formatPdfReturnDateTime = formatPdfReturnDate;
 
+/**
+ * Normalize cheque reference strings by collapsing duplicated "Chq #" / "Cheque #" prefixes
+ * (e.g., "Chq #Chq #549212" -> "Chq #549212").
+ */
+function sanitizeChequeReference(rawRef?: string): string | undefined {
+  if (!rawRef) return undefined;
+  return rawRef
+    .replace(/\b(?:Chq|Cheque)\s*#\s*(?:(?:Chq|Cheque)\s*#\s*)+/gi, 'Chq #')
+    .trim();
+}
+
 export class InvoicePdfService {
   /**
    * Generate A4 Invoice PDF perfectly identical to Frontend Print Engine (100% Visual Parity)
@@ -34,15 +45,19 @@ export class InvoicePdfService {
    *    - Net Total Due (After Returns) / Total Due (Current Bill)
    *    - Tendered breakdown & change returned
    *    - True Previous Due (Old Bills) & Total Accumulated Credit Due
-   * 6. Four-column signature block & bottom tear-off store policy.
+   * 6. Four-column signature block & bottom tear-off store policy with atomic keep-together guard.
    */
   static generate(order: any): InstanceType<typeof PDFDocument> {
-    // A4 Portrait: 595.28 x 841.89 pt
-    const doc = new PDFDocument({ 
-      size: 'A4', 
-      margin: 0, 
-      bufferPages: true 
+    // A4 Portrait: 595.28 x 841.89 pt with explicit 36pt margin and buffered pages for Page X of Y
+    const doc = new PDFDocument({
+      size: 'A4',
+      margin: 36,
+      bufferPages: true,
     });
+
+    // Strict vertical pagination bounds: 20pt breathing room above the bottom page-number bar
+    const PAGE_TOP = 36;
+    const PAGE_BOTTOM = doc.page.height - 56;
 
     const invoiceNo = `INV${order.id || String(Date.now()).slice(-4)}`;
     const dateStr = order.createdAt
@@ -101,7 +116,9 @@ export class InvoicePdfService {
         const d = p.paymentDate || p.createdAt || order.createdAt;
         const dateStr = formatPaymentDateTime(d);
         const pMethod = String(p.method || 'CASH').toUpperCase();
-        let ref = p.reference || p.transactionId || (p.notes ? String(p.notes) : undefined);
+        let ref = sanitizeChequeReference(
+          p.reference || p.transactionId || (p.notes ? String(p.notes) : undefined)
+        );
         if (pMethod === 'CHEQUE' && p.chequeDate) {
           const matDate = new Date(p.chequeDate).toISOString().slice(0, 10);
           if (ref && !ref.includes('Mat:')) {
@@ -129,12 +146,12 @@ export class InvoicePdfService {
           current.splitPayments.forEach((s: any) => {
             const d = s.date || order.createdAt;
             const dateStr = formatPaymentDateTime(d);
-            let ref = s.reference || '';
+            let ref = sanitizeChequeReference(s.reference || '') || '';
             if (String(s.method).toUpperCase() === 'CHEQUE') {
-              const chq = s.chequeNumber || '';
+              const chqRaw = String(s.chequeNumber || '').replace(/^(?:(?:Chq|Cheque)\s*#?\s*)+/i, '').trim();
               const bName = s.bankName || '';
               const mat = s.chequeDate ? new Date(s.chequeDate).toISOString().slice(0, 10) : '';
-              ref = `Chq #${chq || 'N/A'}${bName ? ` | ${bName}` : ''}${mat ? ` | Mat: ${mat}` : ''}`;
+              ref = `Chq #${chqRaw || 'N/A'}${bName ? ` | ${bName}` : ''}${mat ? ` | Mat: ${mat}` : ''}`;
             }
             pdfPayments.push({
               dateTimeStr: dateStr,
@@ -405,21 +422,39 @@ export class InvoicePdfService {
       amt: startX + colWidths.num + colWidths.style + colWidths.desc + colWidths.price + colWidths.qty,
     };
 
-    // Table Header Borders
-    doc.moveTo(startX, tableTop).lineTo(rightMargin, tableTop).lineWidth(1.2).strokeColor('#000000').stroke();
-    
-    doc.fontSize(8).font('Helvetica-Bold').fillColor('#000000');
-    const thY = tableTop + 6;
-    doc.text('#', colX.num, thY, { width: colWidths.num, align: 'center', lineBreak: false });
-    doc.text('STYLE NO', colX.style + 3, thY, { width: colWidths.style - 3, align: 'left', lineBreak: false });
-    doc.text('ITEM DESCRIPTION', colX.desc + 3, thY, { width: colWidths.desc - 3, align: 'left', lineBreak: false });
-    doc.text('UNIT PRICE', colX.price, thY, { width: colWidths.price - 13.5, align: 'right', lineBreak: false }); 
-    doc.text('QTY', colX.qty, thY, { width: colWidths.qty, align: 'center', lineBreak: false });
-    doc.text('AMOUNT', colX.amt, thY, { width: colWidths.amt - 3, align: 'right', lineBreak: false });
-    
-    doc.moveTo(startX, tableTop + 18).lineTo(rightMargin, tableTop + 18).lineWidth(1.2).strokeColor('#000000').stroke();
+    // Helper to draw/redraw the line-items table header at the current Y position
+    const drawItemTableHeader = (y: number): number => {
+      doc.moveTo(startX, y).lineTo(rightMargin, y).lineWidth(1.2).strokeColor('#000000').stroke();
+      doc.fontSize(8).font('Helvetica-Bold').fillColor('#000000');
+      const thY = y + 6;
+      doc.text('#', colX.num, thY, { width: colWidths.num, align: 'center', lineBreak: false });
+      doc.text('STYLE NO', colX.style + 3, thY, { width: colWidths.style - 3, align: 'left', lineBreak: false });
+      doc.text('ITEM DESCRIPTION', colX.desc + 3, thY, { width: colWidths.desc - 3, align: 'left', lineBreak: false });
+      doc.text('UNIT PRICE', colX.price, thY, { width: colWidths.price - 13.5, align: 'right', lineBreak: false });
+      doc.text('QTY', colX.qty, thY, { width: colWidths.qty, align: 'center', lineBreak: false });
+      doc.text('AMOUNT', colX.amt, thY, { width: colWidths.amt - 3, align: 'right', lineBreak: false });
+      doc.moveTo(startX, y + 18).lineTo(rightMargin, y + 18).lineWidth(1.2).strokeColor('#000000').stroke();
+      return y + 24;
+    };
 
-    let curY = tableTop + 24;
+    let curY = drawItemTableHeader(tableTop);
+
+    /**
+     * Centralized explicit pagination guard.
+     * Pre-checks whether `neededHeight` fits above `PAGE_BOTTOM`; if not, adds a new page,
+     * resets `curY` to `PAGE_TOP`, and invokes `onNewPage` (e.g. to repeat table headers)
+     * so PDFKit's implicit auto-pagination is never triggered.
+     */
+    const ensureSpace = (neededHeight: number, onNewPage?: () => void): number => {
+      if (curY + neededHeight > PAGE_BOTTOM) {
+        doc.addPage();
+        curY = PAGE_TOP;
+        if (onNewPage) {
+          onNewPage();
+        }
+      }
+      return curY;
+    };
 
     (order.items || []).forEach((item: any, idx: number) => {
       const variantObj = item.variant || {};
@@ -447,23 +482,10 @@ export class InvoicePdfService {
       const totalDescHeight = nameHeight + (meta ? metaHeight + 2 : 0) + (itemDiscVal > 0 ? discHeight + 2 : 0);
       const rowHeight = Math.max(22, totalDescHeight + 8);
 
-      // ⭐ Safe Page Break Guard: Prevents items from printing outside A4 bounds
-      if (curY + rowHeight > 780) {
-        doc.addPage();
-        curY = 50; // Reset to top of new page
-        
-        // Re-draw table header on new page for better readability
-        doc.moveTo(startX, curY).lineTo(rightMargin, curY).lineWidth(1.2).strokeColor('#000000').stroke();
-        doc.fontSize(8).font('Helvetica-Bold').fillColor('#000000');
-        doc.text('#', colX.num, curY + 6, { width: colWidths.num, align: 'center', lineBreak: false });
-        doc.text('STYLE NO', colX.style + 3, curY + 6, { width: colWidths.style - 3, align: 'left', lineBreak: false });
-        doc.text('ITEM DESCRIPTION', colX.desc + 3, curY + 6, { width: colWidths.desc - 3, align: 'left', lineBreak: false });
-        doc.text('UNIT PRICE', colX.price, curY + 6, { width: colWidths.price - 13.5, align: 'right', lineBreak: false });
-        doc.text('QTY', colX.qty, curY + 6, { width: colWidths.qty, align: 'center', lineBreak: false });
-        doc.text('AMOUNT', colX.amt, curY + 6, { width: colWidths.amt - 3, align: 'right', lineBreak: false });
-        doc.moveTo(startX, curY + 18).lineTo(rightMargin, curY + 18).lineWidth(1.2).strokeColor('#000000').stroke();
-        curY += 24;
-      }
+      // Safe Page Break Guard: Prevents items from printing outside A4 bounds
+      curY = ensureSpace(rowHeight, () => {
+        curY = drawItemTableHeader(curY);
+      });
 
       doc.fontSize(8.6).font('Helvetica-Bold').fillColor('#444444').text(String(idx + 1), colX.num, curY, { width: colWidths.num, align: 'center', lineBreak: false });
       doc.font('Helvetica-Bold').fillColor('#000000').text(styleNo, colX.style + 3, curY, { width: colWidths.style - 3, lineBreak: false });
@@ -494,10 +516,7 @@ export class InvoicePdfService {
 
     // ── 3.5. ITEM RETURN ADJUSTMENT HISTORY (Rendered before financial summary when returns exist) ──
     if (hasReturns) {
-      if (curY + 55 > 760) {
-        doc.addPage();
-        curY = 50;
-      }
+      curY = ensureSpace(55);
 
       doc.fontSize(8.5).font('Helvetica-Bold').fillColor('#b91c1c').text(
         `ITEM RETURN ADJUSTMENT HISTORY (REFUND / CREDIT DEDUCTED: RS ${totalReturnRefund.toLocaleString('en-LK', { minimumFractionDigits: 2 })})`,
@@ -543,10 +562,9 @@ export class InvoicePdfService {
         const textHeight = doc.heightOfString(fullDescText, { width: itemAvailableWidth });
         const rowHeight = Math.max(16, textHeight + 5);
 
-        if (curY + rowHeight > 770) {
-          doc.addPage();
-          curY = drawRetHeader(50);
-        }
+        curY = ensureSpace(rowHeight, () => {
+          curY = drawRetHeader(curY);
+        });
 
         doc.fontSize(8).font('Helvetica').fillColor('#555555').text(String(rCounter), retColX.num, curY, { width: retColWidths.num, align: 'center', lineBreak: false });
         doc.fontSize(8).font('Helvetica-Bold').fillColor('#000000').text(cItem.returnDateFormatted, retColX.date + 2, curY, { width: retColWidths.date - 2, align: 'left', lineBreak: false });
@@ -571,6 +589,10 @@ export class InvoicePdfService {
     const valX = sumX + labelWidth;
     const valWidth = sumWidth - labelWidth; // 105pt
 
+    /**
+     * Render a two-column financial summary row with pre-measured pagination guard
+     * so labels and values never trigger implicit PDFKit auto-pagination.
+     */
     const renderSummaryRow = (
       label: string, 
       value: string, 
@@ -590,17 +612,21 @@ export class InvoicePdfService {
       const labelColor = options.labelColor || '#000000';
       const valColor = options.valColor || '#000000';
 
+      doc.fontSize(fSize).font(isBold ? 'Helvetica-Bold' : 'Helvetica');
+      const labelHeight = doc.heightOfString(label, { width: labelWidth });
+      doc.fontSize(fSize).font('Helvetica-Bold');
+      const valHeight = doc.heightOfString(value, { width: valWidth });
+      const rowHeight = Math.max(labelHeight, valHeight);
+
+      curY = ensureSpace(topPad + rowHeight + bottomPad);
       curY += topPad;
 
       doc.fontSize(fSize).font(isBold ? 'Helvetica-Bold' : 'Helvetica').fillColor(labelColor);
-      const labelHeight = doc.heightOfString(label, { width: labelWidth });
       doc.text(label, sumX, curY, { width: labelWidth, align: 'left' });
 
       doc.fontSize(fSize).font('Helvetica-Bold').fillColor(valColor);
-      const valHeight = doc.heightOfString(value, { width: valWidth });
       doc.text(value, valX, curY, { width: valWidth, align: 'right' });
 
-      const rowHeight = Math.max(labelHeight, valHeight);
       curY += rowHeight + bottomPad;
     };
 
@@ -648,6 +674,7 @@ export class InvoicePdfService {
       const prevDue = updatedBalance + creditApplied;
 
       // 2. Total Return Value
+      curY = ensureSpace(28);
       doc.moveTo(sumX, curY).lineTo(rightMargin, curY).lineWidth(1.2).strokeColor('#000000').stroke();
       curY += 4;
       renderSummaryRow('Total Return Value', `Rs ${formatNumber(Math.abs(Number(order.totalAmount || total)))}`, {
@@ -707,6 +734,7 @@ export class InvoicePdfService {
         }
 
         // 6. Updated Outstanding Balance:
+        curY = ensureSpace(28);
         doc.moveTo(sumX, curY).lineTo(rightMargin, curY).lineWidth(1.2).strokeColor('#000000').stroke();
         curY += 4;
         renderSummaryRow('Updated Outstanding Balance:', `Rs ${formatNumber(updatedBalance)}`, {
@@ -722,6 +750,7 @@ export class InvoicePdfService {
     } else {
       // 3. Net Bill Total: Solid 1.2pt Top, Solid 1.8pt Bottom
       const totalDueLabel = hasReturns ? 'Net Bill Total (After Returns)' : 'Net Bill Total';
+      curY = ensureSpace(28);
       doc.moveTo(sumX, curY).lineTo(rightMargin, curY).lineWidth(1.2).strokeColor('#000000').stroke();
       curY += 4;
       renderSummaryRow(totalDueLabel, `Rs ${total.toLocaleString('en-LK', { minimumFractionDigits: 2 })}`, {
@@ -735,6 +764,7 @@ export class InvoicePdfService {
       curY += 5;
 
       // 4. Paid Amount & Itemized Payment Breakdown
+      curY = ensureSpace(24);
       doc.moveTo(sumX, curY).lineTo(rightMargin, curY).lineWidth(0.75).strokeColor('#888888').dash(2, { space: 2 }).stroke().undash();
       curY += 4;
 
@@ -745,34 +775,55 @@ export class InvoicePdfService {
         valColor: '#000000'
       });
 
-      // Itemized payments (Clean 3-column layout with dynamic multiline calculation to eliminate overlapping)
+      // Itemized payments: widened full-width 3-column breakdown with pre-measured row heights
+      // and strict ensureSpace() pagination guard so timestamps never wrap and pages never explode.
       if (pdfPayments.length > 0) {
-        const colDateWidth = 72;
-        const colAmtWidth = 72;
-        const colDescWidth = sumWidth - colDateWidth - colAmtWidth - 6; // ~115pt safe bounded width
-        const colDescX = sumX + colDateWidth + 3;
-        const colAmtX = sumX + sumWidth - colAmtWidth;
+        const payStartX = startX;
+        const payWidth = pageWidth; // 510.28pt
+        const colDateWidth = 108;
+        const colAmtWidth = 85;
+        const colDescWidth = payWidth - colDateWidth - colAmtWidth - 12; // ~305pt
+        const colDescX = payStartX + colDateWidth + 6;
+        const colAmtX = payStartX + payWidth - colAmtWidth;
+
+        const drawPaymentContinuationHeader = () => {
+          doc.fontSize(7.5).font('Helvetica-Bold').fillColor('#444444')
+            .text('PAYMENT BREAKDOWN (CONT.)', payStartX, curY, { width: payWidth, align: 'left', lineBreak: false });
+          curY += 11;
+          doc.moveTo(payStartX, curY).lineTo(rightMargin, curY).lineWidth(0.6).strokeColor('#cccccc').stroke();
+          curY += 4;
+        };
 
         pdfPayments.forEach((p) => {
           const dateLabel = `  • ${p.dateTimeStr}`;
-          const descText = `${p.method}${p.reference ? ` (${p.reference})` : ''}`;
+          const sanitizedRef = sanitizeChequeReference(p.reference);
+          const descText = `${p.method}${sanitizedRef ? ` (${sanitizedRef})` : ''}`;
           const pVal = `Rs ${p.amount.toLocaleString('en-LK', { minimumFractionDigits: 2 })}`;
 
-          doc.fontSize(7).font('Helvetica');
-          const descHeight = doc.heightOfString(descText, { width: colDescWidth });
-          const dateHeight = doc.heightOfString(dateLabel, { width: colDateWidth });
-          const rowHeight = Math.max(9, descHeight, dateHeight);
+          doc.fontSize(7.5).font('Helvetica');
+          const dateH = doc.heightOfString(dateLabel, { width: colDateWidth });
+          const descH = doc.heightOfString(descText, { width: colDescWidth });
+          doc.fontSize(7.5).font('Helvetica-Bold');
+          const amtH = doc.heightOfString(pVal, { width: colAmtWidth });
 
-          // 1. Render Date Column (Left)
-          doc.fillColor('#555555').text(dateLabel, sumX, curY, { width: colDateWidth, align: 'left' });
+          const payRowHeight = Math.max(14, dateH, descH, amtH) + 4;
 
-          // 2. Render Method & Reference Column (Center, strictly bounded to prevent bleeding into amount)
-          doc.fillColor('#333333').text(descText, colDescX, curY, { width: colDescWidth, align: 'left' });
+          // Pre-check vertical space BEFORE drawing any column of this payment row
+          curY = ensureSpace(payRowHeight, () => drawPaymentContinuationHeader());
+
+          // 1. Render Date/Time Column (Left, non-wrapping)
+          doc.fontSize(7.5).font('Helvetica').fillColor('#555555')
+            .text(dateLabel, payStartX, curY, { width: colDateWidth, align: 'left', lineBreak: false });
+
+          // 2. Render Method & Reference Column (Center, strictly bounded)
+          doc.fontSize(7.5).font('Helvetica').fillColor('#333333')
+            .text(descText, colDescX, curY, { width: colDescWidth, align: 'left' });
 
           // 3. Render Amount Column (Right, bold black)
-          doc.fontSize(7.5).font('Helvetica-Bold').fillColor('#000000').text(pVal, colAmtX, curY, { width: colAmtWidth, align: 'right' });
+          doc.fontSize(7.5).font('Helvetica-Bold').fillColor('#000000')
+            .text(pVal, colAmtX, curY, { width: colAmtWidth, align: 'right', lineBreak: false });
 
-          curY += rowHeight + 2.5;
+          curY += payRowHeight;
         });
         curY += 2;
       }
@@ -811,6 +862,7 @@ export class InvoicePdfService {
 
       // 6. Previous Due & Total Accumulated Credit
       if (hasCreditLedger) {
+        curY = ensureSpace(24);
         doc.moveTo(sumX, curY).lineTo(rightMargin, curY).lineWidth(0.75).strokeColor('#888888').dash(2, { space: 2 }).stroke().undash();
         curY += 4;
 
@@ -821,6 +873,7 @@ export class InvoicePdfService {
           valColor: '#000000'
         });
 
+        curY = ensureSpace(28);
         doc.moveTo(sumX, curY).lineTo(rightMargin, curY).lineWidth(1.2).strokeColor('#000000').stroke();
         curY += 4;
         renderSummaryRow('Total Outstanding Due Balance', `Rs ${grandTotalCreditDue.toLocaleString('en-LK', { minimumFractionDigits: 2 })}`, {
@@ -835,19 +888,14 @@ export class InvoicePdfService {
       }
     }
 
-    // ── 5. SIGNATURES (Dynamically positioned with clear vertical gaps) ──
-    // Provide a clear vertical gap directly above signature lines (min 50pt)
-    // If not enough room before footer, carry over to next page with generous top breathing room
-    let sigY = curY + 50;
-    
-    if (sigY + 75 > 740) {
-      doc.addPage();
-      sigY = 100; // Generous margin when carried over to a new page
-    } else {
-      sigY = Math.max(sigY, 715); 
-    }
+    // ── 5. ATOMIC KEEP-TOGETHER SIGNATURES & FOOTER POLICY ──
+    // Pre-check total height (~92pt) so signatures and footer never split across pages
+    // and never trigger an implicit trailing blank page.
+    const signatureAndFooterHeight = 92;
+    curY = ensureSpace(signatureAndFooterHeight);
+    const sigY = Math.max(curY + 22, PAGE_BOTTOM - 70);
 
-    const sigWidth = 95; 
+    const sigWidth = 95;
     const sigGap = (pageWidth - sigWidth * 4) / 3;
 
     ['CUSTOMER', 'MARKETING OFFICER', 'DELIVERY', 'AUTHORIZED'].forEach((title, i) => {
@@ -856,11 +904,29 @@ export class InvoicePdfService {
       doc.fontSize(7.1).font('Helvetica-Bold').fillColor('#000000').text(title, sX, sigY + 4, { width: sigWidth, align: 'center', characterSpacing: 0.5, lineBreak: false });
     });
 
-    // ── 6. FOOTER POLICY (Clear gap below signatures and below footer text) ──
-    const footerLineY = Math.max(sigY + 45, 770);
+    // ── 6. FOOTER POLICY (Clear gap below signatures and safe clearance above page-number bar) ──
+    const footerLineY = sigY + 38;
     doc.moveTo(startX, footerLineY).lineTo(rightMargin, footerLineY).lineWidth(0.75).strokeColor('#000000').stroke();
     doc.fontSize(8.5).font('Helvetica-Bold').fillColor('#000000').text('THANK YOU FOR YOUR BUSINESS', startX, footerLineY + 8, { width: pageWidth, align: 'center', characterSpacing: 1.1, lineBreak: false });
     doc.fontSize(7.5).font('Helvetica').fillColor('#222222').text('Returns and exchanges are valid only for 7 days with original invoice.', startX, footerLineY + 20, { width: pageWidth, align: 'center', lineBreak: false });
+
+    // ── 7. TWO-PASS PAGE NUMBERING (Page X of Y) ──
+    const range = doc.bufferedPageRange();
+    for (let i = 0; i < range.count; i++) {
+      doc.switchToPage(range.start + i);
+      const prevBottomMargin = doc.page.margins.bottom;
+      doc.page.margins.bottom = 0;
+      doc
+        .fontSize(7.5)
+        .font('Helvetica')
+        .fillColor('#666666')
+        .text(`Page ${i + 1} of ${range.count}`, startX, doc.page.height - 24, {
+          width: pageWidth,
+          align: 'right',
+          lineBreak: false,
+        });
+      doc.page.margins.bottom = prevBottomMargin;
+    }
 
     return doc;
   }

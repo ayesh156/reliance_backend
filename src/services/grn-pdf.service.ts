@@ -7,11 +7,15 @@ export class GrnPdfService {
    * Generate A4 Goods Received Note (GRN) PDF identical to standard business layout
    */
   static generate(purchase: any): InstanceType<typeof PDFDocument> {
-    const doc = new PDFDocument({ 
-      size: 'A4', 
-      margin: 0, 
-      bufferPages: true 
+    const doc = new PDFDocument({
+      size: 'A4',
+      margin: 36,
+      bufferPages: true,
     });
+
+    // Strict vertical pagination bounds: 20pt breathing room above the bottom page-number bar
+    const PAGE_TOP = 36;
+    const PAGE_BOTTOM = doc.page.height - 56;
 
     const grnNo = purchase.invoiceNumber || `PO-${String(purchase.id).padStart(4, '0')}`;
     const dateStr = purchase.purchaseDate
@@ -84,30 +88,59 @@ export class GrnPdfService {
       total: startX + colWidths.num + colWidths.code + colWidths.name + colWidths.qty + colWidths.cost,
     };
 
-    doc.moveTo(startX, tableTop).lineTo(rightMargin, tableTop).lineWidth(1.2).strokeColor('#000000').stroke();
-    const thY = tableTop + 6;
-    doc.fontSize(8).font('Helvetica-Bold').fillColor('#000000');
-    doc.text('#', colX.num, thY, { width: colWidths.num, align: 'center' });
-    doc.text('ITEM CODE', colX.code + 3, thY, { width: colWidths.code });
-    doc.text('MATERIAL DESCRIPTION', colX.name + 3, thY, { width: colWidths.name });
-    doc.text('RECEIVED QTY', colX.qty, thY, { width: colWidths.qty, align: 'center' });
-    doc.text('UNIT COST', colX.cost, thY, { width: colWidths.cost, align: 'right' });
-    doc.text('TOTAL AMOUNT', colX.total, thY, { width: colWidths.total - 3, align: 'right' });
-    doc.moveTo(startX, tableTop + 18).lineTo(rightMargin, tableTop + 18).lineWidth(1.2).strokeColor('#000000').stroke();
+    const drawGrnTableHeader = (y: number): number => {
+      doc.moveTo(startX, y).lineTo(rightMargin, y).lineWidth(1.2).strokeColor('#000000').stroke();
+      const thY = y + 6;
+      doc.fontSize(8).font('Helvetica-Bold').fillColor('#000000');
+      doc.text('#', colX.num, thY, { width: colWidths.num, align: 'center', lineBreak: false });
+      doc.text('ITEM CODE', colX.code + 3, thY, { width: colWidths.code, lineBreak: false });
+      doc.text('MATERIAL DESCRIPTION', colX.name + 3, thY, { width: colWidths.name, lineBreak: false });
+      doc.text('RECEIVED QTY', colX.qty, thY, { width: colWidths.qty, align: 'center', lineBreak: false });
+      doc.text('UNIT COST', colX.cost, thY, { width: colWidths.cost, align: 'right', lineBreak: false });
+      doc.text('TOTAL AMOUNT', colX.total, thY, { width: colWidths.total - 3, align: 'right', lineBreak: false });
+      doc.moveTo(startX, y + 18).lineTo(rightMargin, y + 18).lineWidth(1.2).strokeColor('#000000').stroke();
+      return y + 24;
+    };
 
-    let curY = tableTop + 24;
+    let curY = drawGrnTableHeader(tableTop);
+
+    /**
+     * Centralized explicit pagination guard for GRN PDF.
+     * Pre-checks `neededHeight` against `PAGE_BOTTOM`, adds a page, resets `curY = PAGE_TOP`,
+     * and optionally re-draws the table header.
+     */
+    const ensureSpace = (neededHeight: number, onNewPage?: () => void): number => {
+      if (curY + neededHeight > PAGE_BOTTOM) {
+        doc.addPage();
+        curY = PAGE_TOP;
+        if (onNewPage) {
+          onNewPage();
+        }
+      }
+      return curY;
+    };
+
     (purchase.items || []).forEach((item: any, idx: number) => {
       const mat = item.rawMaterialItem || {};
       const unit = mat.unit ? mat.unit.toLowerCase() : '';
+      const matName = mat.name || 'Raw Material Item';
 
-      doc.fontSize(8.5).font('Helvetica').fillColor('#444444').text(String(idx + 1), colX.num, curY, { width: colWidths.num, align: 'center' });
-      doc.font('Helvetica-Bold').fillColor('#000000').text(mat.code || '-', colX.code + 3, curY, { width: colWidths.code });
-      doc.text(mat.name || 'Raw Material Item', colX.name + 3, curY, { width: colWidths.name });
-      doc.text(`${item.quantity} ${unit}`, colX.qty, curY, { width: colWidths.qty, align: 'center' });
-      doc.font('Helvetica').text(`Rs. ${Number(item.pricePerUnit).toLocaleString()}`, colX.cost, curY, { width: colWidths.cost, align: 'right' });
-      doc.font('Helvetica-Bold').text(`Rs. ${Number(item.rowTotal || (item.quantity * item.pricePerUnit)).toLocaleString()}`, colX.total, curY, { width: colWidths.total - 3, align: 'right' });
+      doc.fontSize(8.5).font('Helvetica-Bold');
+      const nameHeight = doc.heightOfString(matName, { width: colWidths.name - 6 });
+      const rowHeight = Math.max(20, nameHeight + 8);
 
-      curY += 20;
+      curY = ensureSpace(rowHeight, () => {
+        curY = drawGrnTableHeader(curY);
+      });
+
+      doc.fontSize(8.5).font('Helvetica').fillColor('#444444').text(String(idx + 1), colX.num, curY, { width: colWidths.num, align: 'center', lineBreak: false });
+      doc.font('Helvetica-Bold').fillColor('#000000').text(mat.code || '-', colX.code + 3, curY, { width: colWidths.code, lineBreak: false });
+      doc.text(matName, colX.name + 3, curY, { width: colWidths.name - 6 });
+      doc.text(`${item.quantity} ${unit}`, colX.qty, curY, { width: colWidths.qty, align: 'center', lineBreak: false });
+      doc.font('Helvetica').text(`Rs. ${Number(item.pricePerUnit).toLocaleString()}`, colX.cost, curY, { width: colWidths.cost, align: 'right', lineBreak: false });
+      doc.font('Helvetica-Bold').text(`Rs. ${Number(item.rowTotal || (item.quantity * item.pricePerUnit)).toLocaleString()}`, colX.total, curY, { width: colWidths.total - 3, align: 'right', lineBreak: false });
+
+      curY += rowHeight;
       doc.moveTo(startX, curY - 3).lineTo(rightMargin, curY - 3).lineWidth(0.5).strokeColor('#cccccc').dash(2, { space: 2 }).stroke().undash();
     });
 
@@ -120,6 +153,7 @@ export class GrnPdfService {
     curY += 10;
 
     const renderSummaryRow = (label: string, value: string, isBold = false, fontSize = 9, valColor = '#000000') => {
+      curY = ensureSpace(18);
       doc.fontSize(fontSize).font(isBold ? 'Helvetica-Bold' : 'Helvetica').fillColor('#000000').text(label, sumX, curY, { width: labelWidth, align: 'left' });
       doc.font('Helvetica-Bold').fillColor(valColor).text(value, valX, curY, { width: valWidth, align: 'right' });
       curY += 16;
@@ -128,26 +162,46 @@ export class GrnPdfService {
     renderSummaryRow('Total Stock-In Value:', `Rs. ${total.toLocaleString('en-LK', { minimumFractionDigits: 2 })}`, true, 9);
     renderSummaryRow(`Paid Amount (${paymentMethod}):`, `Rs. ${paid.toLocaleString('en-LK', { minimumFractionDigits: 2 })}`, false, 8.8);
 
+    curY = ensureSpace(24);
     doc.moveTo(sumX, curY - 2).lineTo(rightMargin, curY - 2).lineWidth(1).strokeColor('#000000').stroke();
     curY += 3;
     renderSummaryRow('Outstanding Due Balance:', `Rs. ${due.toLocaleString('en-LK', { minimumFractionDigits: 2 })}`, true, 10, due > 0 ? '#b91c1c' : '#15803d');
     doc.moveTo(sumX, curY).lineTo(rightMargin, curY).lineWidth(1.5).strokeColor('#000000').stroke();
 
-    // ⭐ Statement PDF එකේ ආකාරයට අත්සන් තීරු 4 කට සකස් කිරීම
-    const sigY = 740;
-    const sigW = 95; 
+    // Atomic Keep-Together Signatures & Footer Block
+    const signatureAndFooterHeight = 92;
+    curY = ensureSpace(signatureAndFooterHeight);
+    const sigY = Math.max(curY + 22, PAGE_BOTTOM - 70);
+    const sigW = 95;
     const sigGap = (pageWidth - sigW * 4) / 3;
     ['STORE KEEPER', 'CHECKED BY (QUALITY)', 'WAREHOUSE OFFICER', 'AUTHORIZED MANAGER'].forEach((title, i) => {
       const sX = startX + i * (sigW + sigGap);
       doc.moveTo(sX, sigY).lineTo(sX + sigW, sigY).lineWidth(0.75).strokeColor('#000000').stroke();
-      doc.fontSize(6.5).font('Helvetica-Bold').fillColor('#000000').text(title, sX, sigY + 4, { width: sigW, align: 'center', characterSpacing: 0.5 });
+      doc.fontSize(6.5).font('Helvetica-Bold').fillColor('#000000').text(title, sX, sigY + 4, { width: sigW, align: 'center', characterSpacing: 0.5, lineBreak: false });
     });
 
-    // ⭐ Statement PDF එකේ ආකාරයට වෘත්තීය පාදක සටහන (Footer Policy) එකතු කිරීම
-    const footerLineY = 776;
+    const footerLineY = sigY + 38;
     doc.moveTo(startX, footerLineY).lineTo(rightMargin, footerLineY).lineWidth(0.75).strokeColor('#000000').stroke();
-    doc.fontSize(8.5).font('Helvetica-Bold').fillColor('#000000').text('RELIANCE CLOTHING · WAREHOUSE & INVENTORY DIVISION', startX, footerLineY + 8, { width: pageWidth, align: 'center', characterSpacing: 1.1 });
-    doc.fontSize(7.5).font('Helvetica').fillColor('#222222').text('Goods received are verified and entered into raw material stock ledger. For inquiries contact warehouse manager.', startX, footerLineY + 20, { width: pageWidth, align: 'center' });
+    doc.fontSize(8.5).font('Helvetica-Bold').fillColor('#000000').text('RELIANCE CLOTHING · WAREHOUSE & INVENTORY DIVISION', startX, footerLineY + 8, { width: pageWidth, align: 'center', characterSpacing: 1.1, lineBreak: false });
+    doc.fontSize(7.5).font('Helvetica').fillColor('#222222').text('Goods received are verified and entered into raw material stock ledger. For inquiries contact warehouse manager.', startX, footerLineY + 20, { width: pageWidth, align: 'center', lineBreak: false });
+
+    // Two-pass Page X of Y numbering
+    const range = doc.bufferedPageRange();
+    for (let i = 0; i < range.count; i++) {
+      doc.switchToPage(range.start + i);
+      const prevBottomMargin = doc.page.margins.bottom;
+      doc.page.margins.bottom = 0;
+      doc
+        .fontSize(7.5)
+        .font('Helvetica')
+        .fillColor('#666666')
+        .text(`Page ${i + 1} of ${range.count}`, startX, doc.page.height - 24, {
+          width: pageWidth,
+          align: 'right',
+          lineBreak: false,
+        });
+      doc.page.margins.bottom = prevBottomMargin;
+    }
 
     return doc;
   }
