@@ -1,7 +1,13 @@
 import PDFDocument from 'pdfkit';
 import path from 'path';
 import fs from 'fs';
-import type { ReportModule } from './report.service.ts';
+import { formatColomboYMD, type ReportModule } from './report.service.ts';
+
+function fmtColomboDate(d: any): string {
+  if (!d) return '-';
+  const ymd = formatColomboYMD(d);
+  return ymd || String(d).split('T')[0] || '-';
+}
 
 /**
  * Formats a Date strictly as "YYYY-MM-DD hh:mm AM/PM" in Asia/Colombo (+05:30).
@@ -74,6 +80,7 @@ const MODULE_TITLES: Record<ReportModule, string> = {
   cheques: 'CHEQUE LEDGER & REALIZATION FORECAST',
   expenses: 'EXPENSES & OPERATIONAL OUTFLOWS',
   customers: 'CUSTOMER DIRECTORY & DUE REPORT',
+  monthly_invoices: 'MONTH-WISE INVOICE REPORT',
 };
 
 /**
@@ -82,7 +89,7 @@ const MODULE_TITLES: Record<ReportModule, string> = {
  */
 function getProductionStageColumns(stageFilter?: string): (ColumnDef & { sumKey?: string })[] {
   const norm = String(stageFilter || 'ALL STAGES').toUpperCase();
-  const fmtDate = (d: any) => (d ? String(d).split('T')[0] : '-');
+  const fmtDate = (d: any) => fmtColomboDate(d);
   const fmtYards = (v: any) => formatYardsNum(Number(v || 0));
   const fmtInt = (v: any) => formatIntCount(Number(v || 0));
   const fmtStatus = (v: any, r: any) => (r && r.isStockSynced ? 'IN STOCK' : (v || '-'));
@@ -219,20 +226,21 @@ function getModuleColumns(module: ReportModule, stageFilter?: string): (ColumnDe
   switch (module) {
     case 'sales':
       return [
-        { header: 'INV #', width: 62, key: 'invoiceNumber' },
-        { header: 'DATE', width: 65, key: 'createdAt', format: (d) => String(d).split('T')[0] },
-        { header: 'CUSTOMER', width: 95, key: 'customerName' },
-        { header: 'ROLE', width: 50, align: 'center', key: 'userRole', format: (r, row) => String(r || row?.role || row?.user?.role || 'SYSTEM').toUpperCase() },
-        { header: 'SUBTOTAL', width: 60, align: 'right', key: 'subtotal', format: (v) => formatCurrency(v).replace('Rs. ', '') },
-        { header: 'DISC', width: 45, align: 'right', key: 'discount', format: (v) => (v > 0 ? `-${v}` : '-') },
-        { header: 'NET AMT', width: 65, align: 'right', key: 'totalAmount', format: (v) => formatCurrency(v).replace('Rs. ', '') },
-        { header: 'DUE', width: 68.28, align: 'right', key: 'dueAmount', format: (v) => (v > 0 ? formatCurrency(v).replace('Rs. ', '') : '-') },
+        { header: 'INV #', width: 48, key: 'invoiceNumber' },
+        { header: 'DATE', width: 54, key: 'createdAt', format: (d) => fmtColomboDate(d) },
+        { header: 'CUSTOMER', width: 88, key: 'customerName' },
+        { header: 'ROLE', width: 42, align: 'center', key: 'userRole', format: (r, row) => String(r || row?.role || row?.user?.role || 'SYSTEM').toUpperCase() },
+        { header: 'SUBTOTAL', width: 54, align: 'right', key: 'subtotal', format: (v) => formatCurrency(v).replace('Rs. ', ''), sumKey: 'subtotal' },
+        { header: 'DISC', width: 40, align: 'right', key: 'discount', format: (v) => (Number(v) > 0 ? `-${formatCurrency(v).replace('Rs. ', '')}` : '-'), sumKey: 'discount' },
+        { header: 'NET AMT', width: 58, align: 'right', key: 'totalAmount', format: (v) => formatCurrency(v).replace('Rs. ', ''), sumKey: 'totalAmount' },
+        { header: 'PAID', width: 58, align: 'right', key: 'paidAmount', format: (v) => (Number(v) > 0 ? formatCurrency(v).replace('Rs. ', '') : '-'), sumKey: 'paidAmount' },
+        { header: 'DUE', width: 68.28, align: 'right', key: 'dueAmount', format: (v) => (Number(v) > 0 ? formatCurrency(v).replace('Rs. ', '') : '-'), sumKey: 'dueAmount' },
       ];
 
     case 'returns':
       return [
         { header: 'RETURN #', width: 68, key: 'returnId' },
-        { header: 'DATE', width: 62, key: 'returnDate', format: (d) => String(d).split('T')[0] },
+        { header: 'DATE', width: 62, key: 'returnDate', format: (d) => fmtColomboDate(d) },
         { header: 'INV #', width: 55, key: 'invoiceNumber' },
         { header: 'CUSTOMER', width: 85, key: 'customerName' },
         { header: 'REASON', width: 75, key: 'reason' },
@@ -304,8 +312,8 @@ function getModuleColumns(module: ReportModule, stageFilter?: string): (ColumnDe
         { header: 'INV #', width: 60, key: 'invoiceNumber' },
         { header: 'CUSTOMER', width: 85, key: 'customerName' },
         { header: 'CASHIER', width: 75, key: 'cashier' },
-        { header: 'CREATED', width: 70, key: 'createdAt', format: (d) => String(d).split('T')[0] },
-        { header: 'MODIFIED', width: 70, key: 'updatedAt', format: (d) => String(d).split('T')[0] },
+        { header: 'CREATED', width: 70, key: 'createdAt', format: (d) => fmtColomboDate(d) },
+        { header: 'MODIFIED', width: 70, key: 'updatedAt', format: (d) => fmtColomboDate(d) },
         { header: 'DELTA (MIN)', width: 55, align: 'center', key: 'timeDeltaMinutes' },
         { header: 'AMOUNT', width: 55, align: 'right', key: 'totalAmount', format: (v) => formatCurrency(v).replace('Rs. ', '') },
         { header: 'STATUS', width: 40.28, align: 'center', key: 'status' },
@@ -352,7 +360,7 @@ function getModuleColumns(module: ReportModule, stageFilter?: string): (ColumnDe
     case 'expenses':
       return [
         { header: 'EXP #', width: 60, key: 'code' },
-        { header: 'DATE', width: 60, key: 'date', format: (d) => String(d).split('T')[0] },
+        { header: 'DATE', width: 60, key: 'date', format: (d) => fmtColomboDate(d) },
         { header: 'PRIMARY CATEGORY', width: 85, key: 'categoryName' },
         { header: 'SUB-CATEGORY', width: 80, key: 'subCategoryName', format: (v) => v || '-' },
         { header: 'DESCRIPTION', width: 140.28, key: 'description', format: (v) => v || '-' },
@@ -367,6 +375,21 @@ function getModuleColumns(module: ReportModule, stageFilter?: string): (ColumnDe
         { header: 'ADDRESS / CITY', width: 156.28, key: 'fullAddress', format: (v) => v || '-' },
         { header: 'DUE BILLS', width: 45, align: 'center', key: 'unpaidInvoicesCount', format: (v) => formatIntCount(Number(v || 0)) },
         { header: 'DUE BALANCE (RS.)', width: 80, align: 'right', key: 'outstandingBalance', format: (v) => formatCurrency(v).replace('Rs. ', ''), sumKey: 'outstandingBalance' },
+      ];
+
+    case 'monthly_invoices':
+      return [
+        { header: 'INV #', width: 42, key: 'invoiceNumber' },
+        { header: 'DATE', width: 48, key: 'dateYmd', format: (d, row) => d || fmtColomboDate(row?.createdAt) },
+        { header: 'TOWN', width: 46, key: 'town', format: (v) => v || 'Unassigned' },
+        { header: 'CUSTOMER / SHOP', width: 74, key: 'customerName' },
+        { header: 'REP / ROLE', width: 50, key: 'repRoleLabel', format: (v, row) => v || `${row?.salesRep || '-'} (${row?.userRole || 'SYS'})` },
+        { header: 'SUBTOTAL', width: 42, align: 'right', key: 'subtotal', format: (v) => formatAmountNum(v), sumKey: 'subtotal' },
+        { header: 'DISC', width: 32, align: 'right', key: 'discount', format: (v) => (Number(v) > 0 ? `-${formatAmountNum(v)}` : '-'), sumKey: 'discount' },
+        { header: 'RETURNS', width: 38, align: 'right', key: 'returnedAmount', format: (v) => (Number(v) > 0 ? formatAmountNum(v) : '-'), sumKey: 'returnedAmount' },
+        { header: 'NET AMT', width: 46, align: 'right', key: 'totalAmount', format: (v) => formatAmountNum(v), sumKey: 'totalAmount' },
+        { header: 'PAID', width: 46, align: 'right', key: 'paidAmount', format: (v) => formatAmountNum(v), sumKey: 'paidAmount' },
+        { header: 'DUE', width: 46.28, align: 'right', key: 'dueAmount', format: (v) => (Number(v) > 0 ? formatAmountNum(v) : '-'), sumKey: 'dueAmount' },
       ];
   }
 }
@@ -384,11 +407,24 @@ function getModuleKpiCards(
 
   if (module === 'sales') {
     cards.push(
+      { label: 'GROSS SALES', value: formatCurrency(sum.grossSales ?? sum.grossRevenue) },
+      { label: 'TOTAL RETURNS', value: formatCurrency(sum.totalReturns) },
       { label: 'NET SALES', value: formatCurrency(sum.netSales) },
+      { label: 'TOTAL PAID', value: formatCurrency(sum.totalPaid) },
+      ...(Number(sum.priorCreditsApplied || 0) > 0
+        ? [{ label: 'PRIOR CREDITS', value: formatCurrency(sum.priorCreditsApplied) }]
+        : []),
+      { label: 'OUTSTANDING DUE', value: formatCurrency(sum.totalDue) },
       { label: 'COST OF SALE (COGS)', value: formatCurrency(sum.totalCostOfGoodsSold || sum.costOfGoodsSold) },
       { label: 'GROSS PROFIT', value: formatCurrency(sum.grossProfit) },
       { label: 'EXPENSES', value: formatCurrency(sum.totalExpenses) },
-      { label: 'NET PROFIT', value: formatCurrency(sum.netProfit) },
+      { label: 'NET PROFIT', value: formatCurrency(sum.netProfit) }
+    );
+  } else if (module === 'monthly_invoices') {
+    cards.push(
+      { label: 'INVOICES', value: String(sum.orderCount || 0) },
+      { label: 'NET SALES', value: formatCurrency(sum.netSales) },
+      { label: 'TOTAL RETURNS', value: formatCurrency(sum.totalReturns) },
       { label: 'TOTAL PAID', value: formatCurrency(sum.totalPaid) },
       { label: 'OUTSTANDING DUE', value: formatCurrency(sum.totalDue) }
     );
@@ -837,9 +873,9 @@ export class ReportPdfService {
       curY = this.drawTableHeader(doc, columns, curY);
     }
 
-    doc.rect(startX, curY, pageWidth, rowHeight).fillColor('#f8fafc').fill();
+    doc.rect(startX, curY, pageWidth, rowHeight).fillColor('#ffffff').fill();
     doc.moveTo(startX, curY).lineTo(rightMargin, curY).lineWidth(0.8).strokeColor('#000000').stroke();
-    doc.moveTo(startX, curY + rowHeight).lineTo(rightMargin, curY + rowHeight).lineWidth(0.8).strokeColor('#000000').stroke();
+    doc.moveTo(startX, curY + rowHeight).lineTo(rightMargin, curY + rowHeight).lineWidth(1.0).strokeColor('#000000').stroke();
 
     doc.fontSize(6.5).font('Helvetica-Bold').fillColor('#000000');
 
@@ -848,6 +884,16 @@ export class ReportPdfService {
     const finOnlyRows = rows.filter((r) => r?.rowType === 'FINISHING');
     const finIronSum = finOnlyRows.reduce((acc, r) => acc + (Number(r?.ironedQty) || 0), 0);
     const finPackSum = finOnlyRows.reduce((acc, r) => acc + (Number(r?.packedQty) || 0), 0);
+    const currencyKeys = new Set([
+      'outstandingBalance',
+      'subtotal',
+      'discount',
+      'totalAmount',
+      'paidAmount',
+      'dueAmount',
+      'returnAmount',
+      'returnedAmount',
+    ]);
 
     columns.forEach((col, idx) => {
       let cellText = '';
@@ -856,9 +902,11 @@ export class ReportPdfService {
       } else if (col.sumKey) {
         if (col.key === 'finishedQty' && col.header === 'FINISHING') {
           cellText = `Ironed: ${finIronSum.toLocaleString('en-LK')}\nPacked: ${finPackSum.toLocaleString('en-LK')}`;
-        } else if (col.key === 'outstandingBalance') {
+        } else if (currencyKeys.has(col.key)) {
           const sumVal = rows.reduce((acc, r) => acc + (Number(r?.[col.sumKey!]) || 0), 0);
-          cellText = formatCurrency(sumVal).replace('Rs. ', '');
+          cellText = col.key === 'discount' && sumVal > 0
+            ? `-${formatCurrency(sumVal).replace('Rs. ', '')}`
+            : formatCurrency(sumVal).replace('Rs. ', '');
         } else {
           const sumVal = batchOnlyRows.reduce((acc, r) => acc + (Number(r?.[col.sumKey!]) || 0), 0);
           cellText = col.key === 'cutQtyYards' ? formatYardsNum(sumVal) : formatIntCount(sumVal);
@@ -1018,8 +1066,39 @@ export class ReportPdfService {
     const continuationTopY = () => 36;
     curY = this.drawTableRows(doc, columns, rows, curY, continuationTopY);
 
-    if ((module === 'production' || module === 'customers') && rows.length > 0) {
+    if ((module === 'production' || module === 'customers' || module === 'sales' || module === 'monthly_invoices') && rows.length > 0) {
       curY = this.drawTableTotalsRow(doc, columns, rows, curY, continuationTopY);
+    }
+
+    // Dedicated Sales Returns & Credit Notes Table (separated from Sales Invoices)
+    if (module === 'sales' && Array.isArray(reportData.returnItems) && reportData.returnItems.length > 0) {
+      if (curY + 80 > 780) {
+        doc.addPage();
+        curY = continuationTopY();
+      } else {
+        curY += 16;
+      }
+
+      doc
+        .fontSize(9)
+        .font('Helvetica-Bold')
+        .fillColor('#000000')
+        .text('SALES RETURNS & CREDIT NOTES (DEDUCTIONS)', 42.5, curY);
+      curY += 14;
+
+      const returnColumns: (ColumnDef & { sumKey?: string })[] = [
+        { header: 'INV #', width: 52, key: 'invoiceNumber' },
+        { header: 'DATE', width: 58, key: 'dateYmd', format: (d, r) => d || fmtColomboDate(r?.createdAt) },
+        { header: 'CUSTOMER', width: 115, key: 'customerName' },
+        { header: 'PROCESSED BY', width: 78, key: 'salesRep', format: (v, r) => `${v || '-'} (${r?.userRole || 'SYS'})` },
+        { header: 'TYPE', width: 62, key: 'type', format: (v) => (v === 'RETURN_BILL' ? 'Return Bill' : 'Item Return') },
+        { header: 'NOTES', width: 85, key: 'reason' },
+        { header: 'AMOUNT', width: 60.28, align: 'right', key: 'returnAmount', format: (v) => formatCurrency(v).replace('Rs. ', ''), sumKey: 'returnAmount' },
+      ];
+
+      curY = this.drawTableHeader(doc, returnColumns, curY);
+      curY = this.drawTableRows(doc, returnColumns, reportData.returnItems, curY, continuationTopY);
+      curY = this.drawTableTotalsRow(doc, returnColumns, reportData.returnItems, curY, continuationTopY);
     }
 
     // ── Sign-Off Block ──

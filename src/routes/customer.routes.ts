@@ -8,6 +8,7 @@ const router = Router();
  * Routes guarded for ADMIN, STAFF, CASHIER, and REP members
  */
 router.get('/', verifyToken, requireRole('ADMIN', 'STAFF', 'CASHIER', 'REP'), customerController.getCustomers);
+router.get('/monthly-summary', verifyToken, requireRole('ADMIN', 'STAFF', 'CASHIER', 'REP'), customerController.getTownGroupedMonthlySummary);
 router.post('/reconcile', verifyToken, requireRole('ADMIN', 'STAFF', 'CASHIER'), customerController.reconcileCustomerBalances);
 
 // Single receipt fetch endpoint for 80mm consolidated thermal POS reprint
@@ -15,6 +16,9 @@ router.get('/receipts/:receiptId', verifyToken, requireRole('ADMIN', 'STAFF', 'C
 
 // Customer 80mm statement endpoint: profile + all orders + payment methods breakdown
 router.get('/:id/statement', verifyToken, requireRole('ADMIN', 'STAFF', 'CASHIER', 'REP'), customerController.getCustomerStatement);
+
+// Customer monthly ledger endpoint for Slide-Over Side Drawer
+router.get('/:id/monthly-ledger', verifyToken, requireRole('ADMIN', 'STAFF', 'CASHIER', 'REP'), customerController.getCustomerMonthlyLedger);
 
 // Customer receipts list endpoint
 router.get('/:id/receipts', verifyToken, requireRole('ADMIN', 'STAFF', 'CASHIER', 'REP'), customerController.getCustomerReceipts);

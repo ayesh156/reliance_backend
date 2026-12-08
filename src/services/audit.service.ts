@@ -76,6 +76,12 @@ export class AuditService {
         status: { not: OrderStatus.CANCELLED },
       },
       include: {
+        payments: {
+          select: {
+            method: true,
+            amount: true,
+          },
+        },
         items: {
           select: {
             id: true,
@@ -104,19 +110,26 @@ export class AuditService {
     let costOfGoodsSold = 0;
 
     for (const order of orders) {
+      const isReturnBill = Boolean(order.isReturnBill || Number(order.totalAmount || 0) < 0);
       const sub = Number(order.subtotal || order.totalAmount + (order.discount || 0));
       const disc = Number(order.discount || 0);
       const total = Number(order.totalAmount || 0);
-      const paid = Number(order.paidAmount || 0);
-      const due = Math.max(0, Math.round((total - paid) * 100) / 100);
+      const rawPaid = Number(order.paidAmount || 0);
+      const returnCreditOnOrder = (order.payments || [])
+        .filter((p) => String(p.method || '').toUpperCase() === 'RETURN_CREDIT')
+        .reduce((s, p) => s + Math.max(0, Number(p.amount || 0)), 0);
+      const actualPaid = isReturnBill ? 0 : Math.max(0, Math.round((rawPaid - returnCreditOnOrder) * 100) / 100);
 
       grossRevenue += sub;
       totalDiscount += disc;
       netSales += total;
-      totalPaid += paid;
-      totalDue += due;
+      totalPaid += actualPaid;
 
-      if (order.notes && order.notes.includes('returns')) {
+      if (isReturnBill) {
+        totalReturns += Math.abs(total);
+      }
+
+      if (!isReturnBill && order.notes && order.notes.includes('returns')) {
         const parsed = parseOrderStructuredNotes(order.notes);
         if (Array.isArray(parsed.returns)) {
           for (const ret of parsed.returns) {
@@ -126,12 +139,16 @@ export class AuditService {
       }
 
       for (const item of order.items) {
-        if (!item.isReturn) {
+        if (!item.isReturn && !isReturnBill) {
           const cost = Number(item.variant?.costPrice || 0);
           costOfGoodsSold += cost * Number(item.quantity || 0);
         }
       }
     }
+
+    netSales = Math.max(0, Math.round(netSales * 100) / 100);
+    totalPaid = Math.round(totalPaid * 100) / 100;
+    totalDue = Math.max(0, Math.round((netSales - totalPaid) * 100) / 100);
 
     // 2. Fetch Production Material Usages & Finished Garments in period
     const [periodMaterialUsages, productionOrders] = await Promise.all([

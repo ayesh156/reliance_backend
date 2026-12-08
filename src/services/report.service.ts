@@ -18,13 +18,62 @@ export type ReportModule =
   | 'audit'
   | 'cheques'
   | 'expenses'
-  | 'customers';
+  | 'customers'
+  | 'monthly_invoices';
 
 /**
  * Rounds a numeric value cleanly to 2 decimal places to prevent floating-point drift.
  */
 function round2(val: number): number {
   return Math.round((Number(val) || 0) * 100) / 100;
+}
+
+/**
+ * Formats any Date into YYYY-MM-DD strictly in the Asia/Colombo (+05:30) business timezone.
+ */
+export function formatColomboYMD(date: Date | string | number): string {
+  const d = date instanceof Date ? date : new Date(date);
+  if (isNaN(d.getTime())) return '';
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Colombo',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).format(d);
+}
+
+/**
+ * Returns the current calendar year, 1-based month, day, and day-of-week (0=Sun..6=Sat)
+ * in the Asia/Colombo (+05:30) timezone.
+ */
+function getColomboNowParts(): { year: number; month: number; day: number; weekday: number } {
+  const now = new Date();
+  const ymd = formatColomboYMD(now);
+  const [y, m, d] = ymd.split('-').map(Number);
+  const weekdayStr = new Intl.DateTimeFormat('en-US', {
+    timeZone: 'Asia/Colombo',
+    weekday: 'short',
+  }).format(now);
+  const weekdayMap: Record<string, number> = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 };
+  return {
+    year: y,
+    month: m,
+    day: d,
+    weekday: weekdayMap[weekdayStr] ?? 0,
+  };
+}
+
+/**
+ * Constructs a Date representing 00:00:00.000 or 23:59:59.999 in Asia/Colombo (+05:30).
+ */
+export function makeColomboBoundary(year: number, month1Based: number, day: number, isEnd: boolean): Date {
+  // Handle day/month overflow cleanly via UTC calendar arithmetic, then apply +05:30 offset
+  const utcRef = new Date(Date.UTC(year, month1Based - 1, day));
+  const yyyy = utcRef.getUTCFullYear();
+  const mm = String(utcRef.getUTCMonth() + 1).padStart(2, '0');
+  const dd = String(utcRef.getUTCDate()).padStart(2, '0');
+  const time = isEnd ? '23:59:59.999' : '00:00:00.000';
+  return new Date(`${yyyy}-${mm}-${dd}T${time}+05:30`);
 }
 
 /**
@@ -53,7 +102,7 @@ export interface DateFilterResult {
 
 /**
  * Safely parses input date strings supporting YYYY-MM-DD, UTC ISO, and Local ISO formats.
- * Normalizes start to 00:00:00.000 and end to 23:59:59.999.
+ * Normalizes start to 00:00:00.000 and end to 23:59:59.999 in Asia/Colombo (+05:30).
  */
 function parseBoundaryDate(raw?: string | null, isEnd: boolean = false): Date | null {
   if (!raw || typeof raw !== 'string' || !raw.trim()) return null;
@@ -62,30 +111,27 @@ function parseBoundaryDate(raw?: string | null, isEnd: boolean = false): Date | 
   // 1. Check for pure calendar date YYYY-MM-DD in Sri Lanka timezone (+05:30) to avoid timezone shifts
   const ymdMatch = /^(\d{4})-(\d{1,2})-(\d{1,2})$/.exec(str);
   if (ymdMatch) {
-    const yr = ymdMatch[1];
-    const mo = ymdMatch[2].padStart(2, '0');
-    const dy = ymdMatch[3].padStart(2, '0');
-    const time = isEnd ? '23:59:59.999' : '00:00:00.000';
-    const d = new Date(`${yr}-${mo}-${dy}T${time}+05:30`);
+    const yr = Number(ymdMatch[1]);
+    const mo = Number(ymdMatch[2]);
+    const dy = Number(ymdMatch[3]);
+    const d = makeColomboBoundary(yr, mo, dy, isEnd);
     return isNaN(d.getTime()) ? null : d;
   }
 
-  // 2. Parse general ISO or timestamp strings
+  // 2. Parse general ISO or timestamp strings and normalize to Asia/Colombo calendar date
   const parsed = new Date(str);
   if (isNaN(parsed.getTime())) return null;
 
-  if (isEnd) {
-    parsed.setHours(23, 59, 59, 999);
-  } else {
-    parsed.setHours(0, 0, 0, 0);
-  }
-  return parsed;
+  const colomboYmd = formatColomboYMD(parsed);
+  if (!colomboYmd) return null;
+  const [yr, mo, dy] = colomboYmd.split('-').map(Number);
+  return makeColomboBoundary(yr, mo, dy, isEnd);
 }
 
 /**
  * Defensive Date Boundary Normalization & Security Safeguard:
  * - Parses startDate and endDate query parameters safely (handling UTC and Local ISO strings).
- * - Normalizes start to 00:00:00.000 beginning of day and end to 23:59:59.999 end of day.
+ * - Normalizes start to 00:00:00.000 beginning of day and end to 23:59:59.999 end of day in Asia/Colombo (+05:30).
  * - Auto-swaps if startDate > endDate or clamps if needed without throwing 400/500 errors.
  * - Defaults safely to the current calendar month if dates are missing, undefined, or invalid without crashing.
  * - Clamps excessive custom date ranges to 366 days defensively instead of throwing errors.
@@ -96,16 +142,39 @@ export function resolveDateFilter(params: {
   endDate?: string;
   from?: string;
   to?: string;
+  month?: number | string;
+  year?: number | string;
 }): DateFilterResult {
-  const now = new Date();
+  const { year: colYear, month: colMonth, day: colDay, weekday: colWeekday } = getColomboNowParts();
   const rawPreset = (params.preset || '').toLowerCase();
   const rawStartDate = params.startDate || params.from;
   const rawEndDate = params.endDate || params.to;
 
+  // Explicit month + year filter (e.g. Month-wise Invoice Report or Customers Monthly View)
+  if (params.month !== undefined && params.year !== undefined) {
+    const reqMonth = Math.min(12, Math.max(1, Number(params.month) || colMonth));
+    const reqYear = Math.min(2100, Math.max(2000, Number(params.year) || colYear));
+    const start = makeColomboBoundary(reqYear, reqMonth, 1, false);
+    const lastDay = new Date(Date.UTC(reqYear, reqMonth, 0)).getUTCDate();
+    const end = makeColomboBoundary(reqYear, reqMonth, lastDay, true);
+    const startStr = formatColomboYMD(start);
+    const endStr = formatColomboYMD(end);
+    const monthName = new Intl.DateTimeFormat('en-US', {
+      timeZone: 'Asia/Colombo',
+      month: 'long',
+    }).format(start);
+    return {
+      startDate: start,
+      endDate: end,
+      preset: 'monthly',
+      presetLabel: `${monthName} ${reqYear} (${startStr} to ${endStr})`,
+    };
+  }
+
   if (rawPreset === 'daily') {
-    const start = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0, 0);
-    const end = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59, 999);
-    const startStr = start.toISOString().split('T')[0];
+    const start = makeColomboBoundary(colYear, colMonth, colDay, false);
+    const end = makeColomboBoundary(colYear, colMonth, colDay, true);
+    const startStr = formatColomboYMD(start);
     return {
       startDate: start,
       endDate: end,
@@ -115,12 +184,11 @@ export function resolveDateFilter(params: {
   }
 
   if (rawPreset === 'weekly') {
-    const day = now.getDay();
-    const diff = now.getDate() - day + (day === 0 ? -6 : 1);
-    const start = new Date(now.getFullYear(), now.getMonth(), diff, 0, 0, 0, 0);
-    const end = new Date(start.getFullYear(), start.getMonth(), start.getDate() + 6, 23, 59, 59, 999);
-    const startStr = start.toISOString().split('T')[0];
-    const endStr = end.toISOString().split('T')[0];
+    const diff = colDay - colWeekday + (colWeekday === 0 ? -6 : 1);
+    const start = makeColomboBoundary(colYear, colMonth, diff, false);
+    const end = makeColomboBoundary(colYear, colMonth, diff + 6, true);
+    const startStr = formatColomboYMD(start);
+    const endStr = formatColomboYMD(end);
     return {
       startDate: start,
       endDate: end,
@@ -130,24 +198,24 @@ export function resolveDateFilter(params: {
   }
 
   if (rawPreset === 'yearly') {
-    const start = new Date(now.getFullYear(), 0, 1, 0, 0, 0, 0);
-    const end = new Date(now.getFullYear(), 11, 31, 23, 59, 59, 999);
-    const startStr = start.toISOString().split('T')[0];
-    const endStr = end.toISOString().split('T')[0];
+    const start = makeColomboBoundary(colYear, 1, 1, false);
+    const end = makeColomboBoundary(colYear, 12, 31, true);
+    const startStr = formatColomboYMD(start);
+    const endStr = formatColomboYMD(end);
     return {
       startDate: start,
       endDate: end,
       preset: 'yearly',
-      presetLabel: `Year ${now.getFullYear()} (${startStr} to ${endStr})`,
+      presetLabel: `Year ${colYear} (${startStr} to ${endStr})`,
     };
   }
 
   if (rawPreset === 'next_year') {
-    const nextYear = now.getFullYear() + 1;
-    const start = new Date(nextYear, 0, 1, 0, 0, 0, 0);
-    const end = new Date(nextYear, 11, 31, 23, 59, 59, 999);
-    const startStr = start.toISOString().split('T')[0];
-    const endStr = end.toISOString().split('T')[0];
+    const nextYear = colYear + 1;
+    const start = makeColomboBoundary(nextYear, 1, 1, false);
+    const end = makeColomboBoundary(nextYear, 12, 31, true);
+    const startStr = formatColomboYMD(start);
+    const endStr = formatColomboYMD(end);
     return {
       startDate: start,
       endDate: end,
@@ -162,17 +230,22 @@ export function resolveDateFilter(params: {
 
     // Single-date selection handling: if only one boundary provided, set end = start or start = end
     if (parsedStart && !parsedEnd) {
-      parsedEnd = new Date(parsedStart.getFullYear(), parsedStart.getMonth(), parsedStart.getDate(), 23, 59, 59, 999);
+      const ymd = formatColomboYMD(parsedStart);
+      const [y, m, d] = ymd.split('-').map(Number);
+      parsedEnd = makeColomboBoundary(y, m, d, true);
     } else if (!parsedStart && parsedEnd) {
-      parsedStart = new Date(parsedEnd.getFullYear(), parsedEnd.getMonth(), parsedEnd.getDate(), 0, 0, 0, 0);
+      const ymd = formatColomboYMD(parsedEnd);
+      const [y, m, d] = ymd.split('-').map(Number);
+      parsedStart = makeColomboBoundary(y, m, d, false);
     }
 
     // Fallback: If both dates missing or invalid, default safely to current calendar month
     if (!parsedStart || !parsedEnd || isNaN(parsedStart.getTime()) || isNaN(parsedEnd.getTime())) {
-      const defaultStart = new Date(now.getFullYear(), now.getMonth(), 1, 0, 0, 0, 0);
-      const defaultEnd = new Date(now.getFullYear(), now.getMonth() + 1, 0, 23, 59, 59, 999);
-      const startStr = defaultStart.toISOString().split('T')[0];
-      const endStr = defaultEnd.toISOString().split('T')[0];
+      const defaultStart = makeColomboBoundary(colYear, colMonth, 1, false);
+      const lastDay = new Date(Date.UTC(colYear, colMonth, 0)).getUTCDate();
+      const defaultEnd = makeColomboBoundary(colYear, colMonth, lastDay, true);
+      const startStr = formatColomboYMD(defaultStart);
+      const endStr = formatColomboYMD(defaultEnd);
       return {
         startDate: defaultStart,
         endDate: defaultEnd,
@@ -183,22 +256,25 @@ export function resolveDateFilter(params: {
 
     // Safe Guard: If start > end, swap them instead of throwing 400/500 errors
     if (parsedStart.getTime() > parsedEnd.getTime()) {
-      const tempTime = parsedStart.getTime();
-      parsedStart = new Date(parsedEnd.getFullYear(), parsedEnd.getMonth(), parsedEnd.getDate(), 0, 0, 0, 0);
-      const tempDate = new Date(tempTime);
-      parsedEnd = new Date(tempDate.getFullYear(), tempDate.getMonth(), tempDate.getDate(), 23, 59, 59, 999);
+      const tempYmd = formatColomboYMD(parsedStart);
+      const endYmd = formatColomboYMD(parsedEnd);
+      const [sy, sm, sd] = endYmd.split('-').map(Number);
+      const [ey, em, ed] = tempYmd.split('-').map(Number);
+      parsedStart = makeColomboBoundary(sy, sm, sd, false);
+      parsedEnd = makeColomboBoundary(ey, em, ed, true);
     }
 
     // DoS Safeguard: Clamping max range to 366 days defensively without crashing
     const MAX_DAYS = 366;
     const diffDays = (parsedEnd.getTime() - parsedStart.getTime()) / (1000 * 60 * 60 * 24);
     if (diffDays > MAX_DAYS) {
-      parsedEnd = new Date(parsedStart.getTime() + MAX_DAYS * 24 * 60 * 60 * 1000);
-      parsedEnd.setHours(23, 59, 59, 999);
+      const clampedEnd = new Date(parsedStart.getTime() + MAX_DAYS * 24 * 60 * 60 * 1000);
+      const [ey, em, ed] = formatColomboYMD(clampedEnd).split('-').map(Number);
+      parsedEnd = makeColomboBoundary(ey, em, ed, true);
     }
 
-    const startStr = parsedStart.toISOString().split('T')[0];
-    const endStr = parsedEnd.toISOString().split('T')[0];
+    const startStr = formatColomboYMD(parsedStart);
+    const endStr = formatColomboYMD(parsedEnd);
     return {
       startDate: parsedStart,
       endDate: parsedEnd,
@@ -207,17 +283,21 @@ export function resolveDateFilter(params: {
     };
   }
 
-  // Default: 'monthly' (1st of month to end of current month)
-  const start = new Date(now.getFullYear(), now.getMonth(), 1, 0, 0, 0, 0);
-  const end = new Date(now.getFullYear(), now.getMonth() + 1, 0, 23, 59, 59, 999);
-  const startStr = start.toISOString().split('T')[0];
-  const endStr = end.toISOString().split('T')[0];
-  const monthName = start.toLocaleString('default', { month: 'long' });
+  // Default: 'monthly' (1st of month to end of current month in Asia/Colombo)
+  const start = makeColomboBoundary(colYear, colMonth, 1, false);
+  const lastDay = new Date(Date.UTC(colYear, colMonth, 0)).getUTCDate();
+  const end = makeColomboBoundary(colYear, colMonth, lastDay, true);
+  const startStr = formatColomboYMD(start);
+  const endStr = formatColomboYMD(end);
+  const monthName = new Intl.DateTimeFormat('en-US', {
+    timeZone: 'Asia/Colombo',
+    month: 'long',
+  }).format(start);
   return {
     startDate: start,
     endDate: end,
     preset: 'monthly',
-    presetLabel: `${monthName} ${now.getFullYear()} (${startStr} to ${endStr})`,
+    presetLabel: `${monthName} ${colYear} (${startStr} to ${endStr})`,
   };
 }
 
@@ -309,6 +389,12 @@ export class ReportService {
       where: returnWhereClause,
       select: {
         id: true,
+        invoiceNumber: true,
+        customerId: true,
+        customerName: true,
+        customerPhone: true,
+        customer: { select: { id: true, name: true, phone: true } },
+        user: { select: { id: true, name: true, role: true } },
         notes: true,
         updatedAt: true,
         createdAt: true,
@@ -369,17 +455,23 @@ export class ReportService {
       OTHER: { count: 0, amount: 0 },
     };
 
-    const tableItems = orders.map((order) => {
+    const allMappedItems = orders.map((order) => {
       const isReturnBill = Boolean(order.isReturnBill || Number(order.totalAmount || 0) < 0);
       const sub = Number(order.subtotal || order.totalAmount + (order.discount || 0));
       const disc = Number(order.discount || 0);
       const total = Number(order.totalAmount || 0);
-      const paid = Number(order.paidAmount || 0);
-      const due = Math.max(0, Math.round((total - paid) * 100) / 100);
+      const rawPaid = Number(order.paidAmount || 0);
+      const returnCreditOnOrder = (order.payments || [])
+        .filter((p) => String(p.method || '').toUpperCase() === 'RETURN_CREDIT')
+        .reduce((s, p) => s + Math.max(0, Number(p.amount || 0)), 0);
+      // Actual cash/card/cheque/bank paid (excluding RETURN_CREDIT non-cash offsets)
+      const actualPaid = isReturnBill ? 0 : Math.max(0, round2(rawPaid - returnCreditOnOrder));
+      // Return bills never create positive outstanding due
+      const due = isReturnBill ? 0 : Math.max(0, round2(total - rawPaid));
 
       grossRevenue += sub;
       totalDiscount += disc;
-      totalPaid += paid;
+      totalPaid += actualPaid;
       totalDue += due;
 
       if (isReturnBill) {
@@ -432,8 +524,8 @@ export class ReportService {
 
       const customerAddr = order.customer?.address || (order as any).shippingAddress || [order.customer?.address, order.customer?.city].filter(Boolean).join(', ') || '-';
 
-      let orderReturns = 0;
-      if (order.notes && order.notes.includes('returns')) {
+      let orderReturns = isReturnBill ? Math.abs(total) : 0;
+      if (!isReturnBill && order.notes && order.notes.includes('returns')) {
         const parsed = parseOrderStructuredNotes(order.notes);
         if (Array.isArray(parsed.returns)) {
           for (const ret of parsed.returns) {
@@ -463,10 +555,13 @@ export class ReportService {
         id: order.id,
         invoiceNumber: order.invoiceNumber || `INV${order.id}`,
         createdAt: order.createdAt.toISOString(),
+        dateYmd: formatColomboYMD(order.createdAt),
+        isReturnBill,
+        customerId: order.customerId || order.customer?.id || null,
         customerName: order.customer?.name || order.customerName || 'Walk-in Customer',
         customerPhone: order.customer?.phone || order.customerPhone || '-',
         customerAddress: customerAddr,
-        customerCity: order.customer?.city || '-',
+        customerCity: order.customer?.city || order.city || '-',
         customer: order.customer,
         source: order.source,
         orderType,
@@ -475,8 +570,11 @@ export class ReportService {
         discount: Math.round(disc * 100) / 100,
         discountType: (order as any).discountType || 'FIXED',
         returnedAmount: Math.round(orderReturns * 100) / 100,
+        returnCreditApplied: isReturnBill
+          ? round2(Number(order.returnCreditApplied || Math.abs(total)))
+          : round2(returnCreditOnOrder),
         totalAmount: Math.round(total * 100) / 100,
-        paidAmount: Math.round(paid * 100) / 100,
+        paidAmount: actualPaid,
         dueAmount: due,
         paymentMethod: rawMethod,
         paymentMethods: paymentMethodsList,
@@ -488,13 +586,92 @@ export class ReportService {
       };
     });
 
-    const orderCount = orders.length;
+    // Separate genuine sales invoices from return bills / negative invoices
+    const tableItems = allMappedItems.filter(
+      (item) => !item.isReturnBill && Number(item.totalAmount || 0) >= 0
+    );
 
-    // ── 2. Net Sales & Accrual Returns Reconciliation ──
-    // Invariant: Net Sales = Sum of Billed Invoices (Wholesale + Retail) - Sum of Customer Returns / Credit Notes
-    const totalReturns = Math.round((periodReturnsTotal + periodReturnBillsTotal) * 100) / 100;
-    const netSales = Math.max(0, Math.round((grossBilledSales - totalReturns) * 100) / 100);
-    const averageOrderValue = orderCount > 0 ? Math.round((netSales / orderCount) * 100) / 100 : 0;
+    const returnItems: Array<{
+      id: string;
+      invoiceNumber: string;
+      createdAt: string;
+      dateYmd: string;
+      customerId: number | null;
+      customerName: string;
+      customerPhone: string;
+      salesRep: string;
+      userRole: string;
+      type: 'RETURN_BILL' | 'INLINE_RETURN';
+      returnAmount: number;
+      reason: string;
+    }> = [];
+
+    for (const item of allMappedItems) {
+      if (item.isReturnBill || Number(item.totalAmount || 0) < 0) {
+        returnItems.push({
+          id: `rb-${item.id}`,
+          invoiceNumber: item.invoiceNumber,
+          createdAt: item.createdAt,
+          dateYmd: item.dateYmd,
+          customerId: item.customerId,
+          customerName: item.customerName,
+          customerPhone: item.customerPhone,
+          salesRep: item.salesRep,
+          userRole: item.userRole,
+          type: 'RETURN_BILL',
+          returnAmount: round2(Math.abs(Number(item.totalAmount || 0))),
+          reason: 'Return Invoice / Credit Note',
+        });
+      }
+    }
+
+    // Also include inline return events recorded in notes during the period
+    const seenInlineRetIds = new Set<string>();
+    const collectInlineReturns = (ord: any) => {
+      if (!ord.notes || !ord.notes.includes('returns')) return;
+      const parsed = parseOrderStructuredNotes(ord.notes);
+      if (!Array.isArray(parsed.returns)) return;
+      for (const ret of parsed.returns) {
+        const retId = ret.returnId || `${ord.id}-${ret.returnDate}`;
+        if (seenInlineRetIds.has(retId)) continue;
+        const retDate = new Date(ret.returnDate || ord.updatedAt || ord.createdAt);
+        if (!isNaN(retDate.getTime()) && retDate >= startDate && retDate <= endDate) {
+          seenInlineRetIds.add(retId);
+          returnItems.push({
+            id: String(retId),
+            invoiceNumber: ord.invoiceNumber || `INV${ord.id}`,
+            createdAt: retDate.toISOString(),
+            dateYmd: formatColomboYMD(retDate),
+            customerId: ord.customerId || ord.customer?.id || null,
+            customerName: ord.customer?.name || ord.customerName || 'Walk-in Customer',
+            customerPhone: ord.customer?.phone || ord.customerPhone || '-',
+            salesRep: ret.recordedBy || ord.user?.name || '-',
+            userRole: ord.user?.role || 'SYSTEM',
+            type: 'INLINE_RETURN',
+            returnAmount: round2(Number(ret.totalReturnRefund || 0)),
+            reason: ret.reason || 'Item Return',
+          });
+        }
+      }
+    };
+    for (const rOrder of returnActivityOrders) collectInlineReturns(rOrder);
+    for (const order of orders) collectInlineReturns(order);
+    returnItems.sort((a, b) => b.dateYmd.localeCompare(a.dateYmd));
+
+    const orderCount = tableItems.length;
+
+    // ── 2. Single Source of Truth Period Reconciliation ──
+    // Compute KPIs directly from the exact normalized tableItems & returnItems arrays
+    // so every KPI card reconciles 100% (0.00 variance) with the table row sums.
+    const tableSubtotal = round2(tableItems.reduce((s, r) => s + Number(r.subtotal || 0), 0));
+    const tableDiscount = round2(tableItems.reduce((s, r) => s + Number(r.discount || 0), 0));
+    const grossSales = round2(tableItems.reduce((s, r) => s + Number(r.totalAmount || 0), 0));
+    const totalReturns = round2(returnItems.reduce((s, r) => s + Number(r.returnAmount || 0), 0));
+    const netSales = Math.max(0, round2(grossSales - totalReturns));
+    totalPaid = round2(tableItems.reduce((s, r) => s + Number(r.paidAmount || 0), 0));
+    totalDue = round2(tableItems.reduce((s, r) => s + Number(r.dueAmount || 0), 0));
+    const priorCreditsApplied = round2(Math.max(0, (netSales - totalPaid) - totalDue));
+    const averageOrderValue = orderCount > 0 ? round2(netSales / orderCount) : 0;
 
     // ── 3. Accrual Cost of Goods Sold (COGS) Calculation ──
     // Invariant: COGS = Sum of (Sold Qty * Unit Cost) - Sum of (Returned Qty * Unit Cost)
@@ -622,15 +799,24 @@ export class ReportService {
 
     return {
       module: 'sales',
-      dateFilter,
+      dateFilter: {
+        ...dateFilter,
+        startDateYmd: formatColomboYMD(startDate),
+        endDateYmd: formatColomboYMD(endDate),
+      },
       summary: {
         orderCount,
+        returnCount: returnItems.length,
+        tableSubtotal,
+        tableDiscount,
+        grossSales,
         grossRevenue: Math.round(grossRevenue * 100) / 100,
-        totalDiscount: Math.round(totalDiscount * 100) / 100,
-        totalReturns: Math.round(totalReturns * 100) / 100,
-        netSales: Math.round(netSales * 100) / 100,
-        totalPaid: Math.round(totalPaid * 100) / 100,
-        totalDue: Math.round(totalDue * 100) / 100,
+        totalDiscount: tableDiscount,
+        totalReturns,
+        netSales,
+        totalPaid,
+        priorCreditsApplied,
+        totalDue,
         averageOrderValue,
         paymentSplit,
         totalCostOfGoodsSold: Math.round(totalCostOfGoodsSold * 100) / 100,
@@ -652,6 +838,7 @@ export class ReportService {
         netOperationalProfit,
       },
       tableItems,
+      returnItems,
     };
   }
 
@@ -2641,7 +2828,15 @@ export class ReportService {
             totalAmount: true,
             paidAmount: true,
             isReturnBill: true,
+            returnCreditApplied: true,
+            paymentMethod: true,
             createdAt: true,
+            payments: {
+              select: {
+                method: true,
+                amount: true,
+              },
+            },
           },
           orderBy: { createdAt: 'desc' },
         },
@@ -2650,11 +2845,32 @@ export class ReportService {
 
     // Reconcile live due balances consistently with CustomerService.getCustomers
     let mapped = customers.map((c) => {
-      const liveDebt = c.orders.reduce(
-        (sum, o) => sum + Math.max(0, (Number(o.totalAmount) || 0) - (Number(o.paidAmount) || 0)),
-        0
-      );
-      const reconciledDebt = round2(liveDebt);
+      let positiveInvoiceDue = 0;
+      let totalReturnCreditAppliedToOrders = 0;
+      let totalCreditReturnBills = 0;
+
+      for (const o of c.orders) {
+        const amt = Number(o.totalAmount) || 0;
+        const paid = Number(o.paidAmount) || 0;
+        const isRet = Boolean(o.isReturnBill || amt < 0);
+        if (isRet) {
+          const method = String(o.paymentMethod || '').toUpperCase();
+          if (method !== 'CASH') {
+            totalCreditReturnBills += Math.abs(amt);
+          }
+        } else {
+          positiveInvoiceDue += Math.max(0, amt - paid);
+          for (const p of (o.payments || [])) {
+            if (String(p.method || '').toUpperCase() === 'RETURN_CREDIT') {
+              totalReturnCreditAppliedToOrders += Math.max(0, Number(p.amount) || 0);
+            }
+          }
+        }
+      }
+
+      // Deduct any credit return bills that were not already applied via RETURN_CREDIT OrderPayment rows
+      const unappliedReturnCredit = Math.max(0, round2(totalCreditReturnBills - totalReturnCreditAppliedToOrders));
+      const reconciledDebt = Math.max(0, round2(positiveInvoiceDue - unappliedReturnCredit));
       const storedBal = round2(Number(c.outstandingBalance) || 0);
       const liveDueBalance = round2(Math.max(storedBal, reconciledDebt));
 
@@ -2759,6 +2975,190 @@ export class ReportService {
   }
 
   /**
+   * 12. MONTH-WISE INVOICE REPORT
+   * Filterable by Month, Year, Town, Customer, and Sales Rep.
+   * Uses unified return deduction and Asia/Colombo timezone normalization.
+   */
+  async getMonthlyInvoicesReport(params: {
+    month?: number;
+    year?: number;
+    town?: string;
+    customerId?: number;
+    repUserId?: number;
+  } = {}) {
+    try {
+      await PaymentService.reconcileMaturedCheques();
+    } catch (err) {
+      console.error('[ReportService.getMonthlyInvoicesReport] Warning: reconcileMaturedCheques failed:', err);
+    }
+
+    const dateFilter = resolveDateFilter({
+      month: params.month,
+      year: params.year,
+    });
+    const { startDate, endDate } = dateFilter;
+
+    const whereClause: any = {
+      createdAt: { gte: startDate, lte: endDate },
+      status: { not: OrderStatus.CANCELLED },
+    };
+
+    if (params.customerId && !isNaN(Number(params.customerId)) && Number(params.customerId) > 0) {
+      whereClause.customerId = Number(params.customerId);
+    }
+
+    if (params.repUserId && !isNaN(Number(params.repUserId)) && Number(params.repUserId) > 0) {
+      const uId = Number(params.repUserId);
+      whereClause.AND = [
+        {
+          OR: [
+            { userId: uId },
+            { customer: { is: { repId: uId } } },
+          ],
+        },
+      ];
+    }
+
+    const orders = await prisma.order.findMany({
+      where: whereClause,
+      orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+      include: {
+        customer: { select: { id: true, name: true, phone: true, address: true, city: true } },
+        payments: { select: { id: true, method: true, amount: true } },
+        user: { select: { id: true, name: true, role: true } },
+      },
+    });
+
+    const cleanTown = (params.town || '').trim().toLowerCase();
+    const townSet = new Set<string>();
+    const customerMap = new Map<number, string>();
+
+    let totalSubtotal = 0;
+    let totalDiscount = 0;
+    let totalReturns = 0;
+    let grossBilledSales = 0;
+    let totalPaid = 0;
+
+    const tableItems: any[] = [];
+
+    for (const order of orders) {
+      const townLabel = (order.customer?.city || order.city || '').trim() || 'Unassigned';
+      townSet.add(townLabel);
+      if (order.customer?.id && order.customer?.name) {
+        customerMap.set(order.customer.id, order.customer.name);
+      }
+
+      if (cleanTown && cleanTown !== 'all' && townLabel.toLowerCase() !== cleanTown) {
+        continue;
+      }
+
+      const isReturnBill = Boolean(order.isReturnBill || Number(order.totalAmount || 0) < 0);
+      const sub = Number(order.subtotal || order.totalAmount + (order.discount || 0));
+      const disc = Number(order.discount || 0);
+      const total = Number(order.totalAmount || 0);
+      const rawPaid = Number(order.paidAmount || 0);
+      const returnCreditOnOrder = (order.payments || [])
+        .filter((p) => String(p.method || '').toUpperCase() === 'RETURN_CREDIT')
+        .reduce((s, p) => s + Math.max(0, Number(p.amount) || 0), 0);
+      const actualPaid = isReturnBill ? 0 : Math.max(0, round2(rawPaid - returnCreditOnOrder));
+      const due = isReturnBill ? 0 : Math.max(0, round2(total - rawPaid));
+
+      let orderReturns = isReturnBill ? Math.abs(total) : 0;
+      if (!isReturnBill && order.notes && order.notes.includes('returns')) {
+        const parsed = parseOrderStructuredNotes(order.notes);
+        if (Array.isArray(parsed.returns)) {
+          for (const ret of parsed.returns) {
+            orderReturns += Number(ret.totalReturnRefund || 0);
+          }
+        }
+      }
+
+      if (isReturnBill) {
+        totalReturns += Math.abs(total);
+      } else {
+        const parsed = parseOrderStructuredNotes(order.notes);
+        const originalBilled = parsed.originalTotalAmount !== undefined ? Number(parsed.originalTotalAmount) : total;
+        grossBilledSales += originalBilled;
+        totalReturns += orderReturns;
+      }
+
+      totalSubtotal += sub;
+      totalDiscount += disc;
+      totalPaid += actualPaid;
+
+      const repName = order.user?.name || '-';
+      const userRole = order.user?.role || 'SYSTEM';
+
+      tableItems.push({
+        id: order.id,
+        invoiceNumber: order.invoiceNumber || `INV${order.id}`,
+        createdAt: order.createdAt.toISOString(),
+        dateYmd: formatColomboYMD(order.createdAt),
+        town: townLabel,
+        customerId: order.customerId || order.customer?.id || null,
+        customerName: order.customer?.name || order.customerName || 'Walk-in Customer',
+        customerPhone: order.customer?.phone || order.customerPhone || '-',
+        salesRep: repName,
+        userRole,
+        repRoleLabel: `${repName} (${userRole})`,
+        isReturnBill,
+        subtotal: round2(sub),
+        discount: round2(disc),
+        returnedAmount: round2(orderReturns),
+        totalAmount: round2(total),
+        paidAmount: actualPaid,
+        dueAmount: due,
+        paymentMethod: order.paymentMethod || (due > 0 ? 'CREDIT' : 'CASH'),
+        status: order.status,
+      });
+    }
+
+    const netSales = Math.max(0, round2(grossBilledSales - totalReturns));
+    const finalPaid = round2(totalPaid);
+    const totalDue = round2(tableItems.reduce((s, r) => s + Number(r.dueAmount || 0), 0));
+    const priorCreditsApplied = round2(Math.max(0, (netSales - finalPaid) - totalDue));
+
+    const availableTowns = Array.from(townSet).sort((a, b) => {
+      if (a === 'Unassigned') return 1;
+      if (b === 'Unassigned') return -1;
+      return a.localeCompare(b, undefined, { sensitivity: 'base' });
+    });
+
+    const availableCustomers = Array.from(customerMap.entries())
+      .map(([id, name]) => ({ id, name }))
+      .sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }));
+
+    return {
+      module: 'monthly_invoices' as const,
+      dateFilter: {
+        ...dateFilter,
+        startDateYmd: formatColomboYMD(startDate),
+        endDateYmd: formatColomboYMD(endDate),
+      },
+      filters: {
+        month: params.month,
+        year: params.year,
+        town: params.town || 'all',
+        customerId: params.customerId || null,
+        repUserId: params.repUserId || null,
+      },
+      availableTowns,
+      availableCustomers,
+      summary: {
+        orderCount: tableItems.length,
+        totalSubtotal: round2(totalSubtotal),
+        totalDiscount: round2(totalDiscount),
+        totalReturns: round2(totalReturns),
+        netSales,
+        totalPaid: finalPaid,
+        priorCreditsApplied,
+        totalDue,
+      },
+      tableItems,
+    };
+  }
+
+  /**
    * Router Dispatcher: Delegates to domain-specific analytical aggregation service
    */
   async getReportData(
@@ -2793,6 +3193,8 @@ export class ReportService {
         return this.getExpensesReport(filter, categoryId, subCategoryId);
       case 'customers':
         return this.getCustomersReport({ repId: repUserId });
+      case 'monthly_invoices':
+        return this.getMonthlyInvoicesReport({ repUserId });
       default:
         throw new HttpException(400, `Unsupported report domain module: ${module}`);
     }
@@ -2800,3 +3202,49 @@ export class ReportService {
 }
 
 export const reportService = new ReportService();
+
+/**
+ * Automated Period Reconciliation Verifier:
+ * Asserts 0.00 discrepancy across all 6 core accounting invariants for any Sales Report payload.
+ */
+export function verifySalesReconciliation(report: {
+  summary: any;
+  tableItems: any[];
+  returnItems?: any[];
+}): { ok: boolean; errors: string[] } {
+  const s = report.summary || {};
+  const salesRows = report.tableItems || [];
+  const returnRows = report.returnItems || [];
+
+  const sumNetAmt = round2(salesRows.reduce((acc, r) => acc + Number(r.totalAmount || 0), 0));
+  const sumReturns = round2(returnRows.reduce((acc, r) => acc + Number(r.returnAmount || 0), 0));
+  const sumPaid = round2(salesRows.reduce((acc, r) => acc + Number(r.paidAmount || 0), 0));
+  const sumDue = round2(salesRows.reduce((acc, r) => acc + Number(r.dueAmount || 0), 0));
+  const cogs = Number(s.cogs ?? s.totalCostOfGoodsSold ?? 0);
+  const expenses = Number(s.totalExpenses ?? 0);
+
+  const errors: string[] = [];
+  if (Math.abs(Number(s.grossSales || 0) - sumNetAmt) >= 0.01) {
+    errors.push(`grossSales (${s.grossSales}) !== sum(salesRows.netAmount) (${sumNetAmt})`);
+  }
+  if (Math.abs(Number(s.totalReturns || 0) - sumReturns) >= 0.01) {
+    errors.push(`totalReturns (${s.totalReturns}) !== sum(returnRows.amount) (${sumReturns})`);
+  }
+  if (Math.abs(Number(s.netSales || 0) - Math.max(0, round2(Number(s.grossSales || 0) - Number(s.totalReturns || 0)))) >= 0.01) {
+    errors.push(`netSales (${s.netSales}) !== grossSales - totalReturns`);
+  }
+  if (Math.abs(Number(s.totalPaid || 0) - sumPaid) >= 0.01) {
+    errors.push(`totalPaid (${s.totalPaid}) !== sum(salesRows.paidAmount) (${sumPaid})`);
+  }
+  if (Math.abs(Number(s.totalDue || 0) - sumDue) >= 0.01) {
+    errors.push(`totalDue (${s.totalDue}) !== sum(salesRows.dueAmount) (${sumDue})`);
+  }
+  if (Math.abs(Number(s.grossProfit || 0) - round2(Number(s.netSales || 0) - cogs)) >= 0.01) {
+    errors.push(`grossProfit (${s.grossProfit}) !== netSales - cogs`);
+  }
+  if (Math.abs(Number(s.netProfit || 0) - round2(Number(s.grossProfit || 0) - expenses)) >= 0.01) {
+    errors.push(`netProfit (${s.netProfit}) !== grossProfit - expenses`);
+  }
+
+  return { ok: errors.length === 0, errors };
+}

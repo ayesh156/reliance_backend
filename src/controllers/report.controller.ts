@@ -1,5 +1,5 @@
 import type { Request, Response } from 'express';
-import { reportService, resolveDateFilter, type ReportModule } from '../services/report.service.ts';
+import { reportService, resolveDateFilter, formatColomboYMD, type ReportModule } from '../services/report.service.ts';
 import { ReportPdfService } from '../services/report-pdf.service.ts';
 import { auditService } from '../services/audit.service.ts';
 import { HttpException } from '../middleware/error.middleware.ts';
@@ -16,6 +16,7 @@ const VALID_MODULES: ReportModule[] = [
   'cheques',
   'expenses',
   'customers',
+  'monthly_invoices',
 ];
 
 /**
@@ -30,7 +31,7 @@ export async function getReportData(req: Request, res: Response): Promise<void> 
   }
 
   const userRole = String(req.user?.role || '').toUpperCase();
-  if (userRole === 'REP' && moduleParam !== 'sales' && moduleParam !== 'customers') {
+  if (userRole === 'REP' && moduleParam !== 'sales' && moduleParam !== 'customers' && moduleParam !== 'monthly_invoices') {
     throw new HttpException(403, 'Forbidden: Representatives are restricted to viewing sales and customer reports.');
   }
 
@@ -46,6 +47,30 @@ export async function getReportData(req: Request, res: Response): Promise<void> 
       dueStatus: req.query.dueStatus ? String(req.query.dueStatus) : undefined,
       repId: cleanRepId,
       sortBy: req.query.sortBy ? String(req.query.sortBy) : undefined,
+    });
+    res.status(200).json({
+      success: true,
+      data: report,
+    });
+    return;
+  }
+
+  if (moduleParam === 'monthly_invoices') {
+    const queryRepId = req.query.repUserId || req.query.userId;
+    const cleanRepId = queryRepId && queryRepId !== 'all' && !isNaN(Number(queryRepId)) && Number(queryRepId) > 0
+      ? Number(queryRepId)
+      : undefined;
+    const effectiveRepUserId = userRole === 'REP' ? Number(req.user?.userId) : cleanRepId;
+    const queryCustomerId = req.query.customerId && req.query.customerId !== 'all' && !isNaN(Number(req.query.customerId))
+      ? Number(req.query.customerId)
+      : undefined;
+
+    const report = await reportService.getMonthlyInvoicesReport({
+      month: req.query.month ? Number(req.query.month) : undefined,
+      year: req.query.year ? Number(req.query.year) : undefined,
+      town: req.query.town ? String(req.query.town) : undefined,
+      customerId: queryCustomerId,
+      repUserId: effectiveRepUserId,
     });
     res.status(200).json({
       success: true,
@@ -110,8 +135,8 @@ function buildBackendProductionFilename(
   const normView = String(viewMode || 'all').toLowerCase() === 'active' ? 'current' : 'all';
   const isUnfilteredAll = stageSlug === 'full-report' && normView === 'all';
   const viewPart = isUnfilteredAll ? '' : `-${normView}`;
-  const startYmd = startDate ? startDate.toISOString().split('T')[0] : new Date().toISOString().split('T')[0];
-  const endYmd = endDate ? endDate.toISOString().split('T')[0] : startYmd;
+  const startYmd = startDate ? formatColomboYMD(startDate) : formatColomboYMD(new Date());
+  const endYmd = endDate ? formatColomboYMD(endDate) : startYmd;
   return `reliance-production-${stageSlug}${viewPart}-${startYmd}-to-${endYmd}.pdf`;
 }
 
@@ -127,7 +152,7 @@ export async function downloadReportPdf(req: Request, res: Response): Promise<vo
   }
 
   const userRole = String(req.user?.role || '').toUpperCase();
-  if (userRole === 'REP' && moduleParam !== 'sales' && moduleParam !== 'customers') {
+  if (userRole === 'REP' && moduleParam !== 'sales' && moduleParam !== 'customers' && moduleParam !== 'monthly_invoices') {
     throw new HttpException(403, 'Forbidden: Representatives are restricted to downloading sales and customer reports.');
   }
 
@@ -157,6 +182,36 @@ export async function downloadReportPdf(req: Request, res: Response): Promise<vo
     return;
   }
 
+  if (moduleParam === 'monthly_invoices') {
+    const queryRepId = req.query.repUserId || req.query.userId;
+    const cleanRepId = queryRepId && queryRepId !== 'all' && !isNaN(Number(queryRepId)) && Number(queryRepId) > 0
+      ? Number(queryRepId)
+      : undefined;
+    const effectiveRepUserId = userRole === 'REP' ? Number(req.user?.userId) : cleanRepId;
+    const queryCustomerId = req.query.customerId && req.query.customerId !== 'all' && !isNaN(Number(req.query.customerId))
+      ? Number(req.query.customerId)
+      : undefined;
+
+    const report = await reportService.getMonthlyInvoicesReport({
+      month: req.query.month ? Number(req.query.month) : undefined,
+      year: req.query.year ? Number(req.query.year) : undefined,
+      town: req.query.town ? String(req.query.town) : undefined,
+      customerId: queryCustomerId,
+      repUserId: effectiveRepUserId,
+    });
+    const pdfDoc = ReportPdfService.generate('monthly_invoices', report, req.user);
+    const dateTag = report.dateFilter?.startDateYmd || formatColomboYMD(new Date());
+    const filename = `reliance-monthly-invoices-report-${dateTag}.pdf`;
+
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+    res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+
+    pdfDoc.pipe(res);
+    pdfDoc.end();
+    return;
+  }
+
   const dateFilter = resolveDateFilter({
     preset: req.query.preset as string,
     startDate: (req.query.startDate || req.query.from) as string,
@@ -175,7 +230,7 @@ export async function downloadReportPdf(req: Request, res: Response): Promise<vo
   const report = await reportService.getReportData(moduleParam, dateFilter, effectiveRepUserId, queryCategoryId, querySubCategoryId, queryStage, queryViewMode);
   const pdfDoc = ReportPdfService.generate(moduleParam, report, req.user, queryStage);
 
-  const dateTag = dateFilter.startDate.toISOString().split('T')[0];
+  const dateTag = formatColomboYMD(dateFilter.startDate);
   const filename =
     moduleParam === 'production'
       ? buildBackendProductionFilename(queryStage, queryViewMode, dateFilter.startDate, dateFilter.endDate)
@@ -224,7 +279,7 @@ export async function downloadConsolidatedReportPdf(req: Request, res: Response)
   const consolidatedReport = await reportService.getConsolidatedReportData(dateFilter);
   const pdfDoc = ReportPdfService.generateConsolidated(consolidatedReport, req.user);
 
-  const dateTag = dateFilter.startDate.toISOString().split('T')[0];
+  const dateTag = formatColomboYMD(dateFilter.startDate);
   const filename = `reliance-consolidated-master-report-${dateTag}.pdf`;
 
   res.setHeader('Content-Type', 'application/pdf');

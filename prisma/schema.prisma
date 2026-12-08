@@ -106,6 +106,7 @@ model Customer {
   updatedAt          DateTime     @updatedAt
 
   @@index([name])
+  @@index([city])
   @@index([isActive])
   @@map("customers")
 }
@@ -300,7 +301,11 @@ model Order {
   createdAt         DateTime      @default(now())
   updatedAt         DateTime      @updatedAt
 
+  @@index([customerId])
   @@index([customerPhone])
+  @@index([city])
+  @@index([createdAt])
+  @@index([createdAt, status])
   @@index([status])
   @@index([invoiceNumber])
   @@index([isDispatched])

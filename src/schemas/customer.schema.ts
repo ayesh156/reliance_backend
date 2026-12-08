@@ -8,6 +8,7 @@ export const createCustomerSchema = z.object({
   phone: z.string().trim().min(7, 'Valid contact number is required'),
   email: z.string().email().optional().nullable().or(z.literal('')),
   address: z.string().optional().nullable(),
+  city: z.string().optional().nullable(),
   nic: z.string().optional().nullable(),
   type: z.enum(['RETAIL', 'WHOLESALE']).optional().default('RETAIL'),
   creditLimit: z.coerce.number().min(0, 'Credit limit must be >= 0').optional().default(0),

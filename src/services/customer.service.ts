@@ -1,8 +1,32 @@
 import { prisma } from '../lib/prisma.ts';
-import { CustomerType } from '@prisma/client';
+import { CustomerType, OrderStatus } from '@prisma/client';
 import { HttpException } from '../middleware/error.middleware.ts';
 import { isValidSriLankanPhone, isValidSriLankanNIC } from '../utils/validators.ts';
 import { PaymentService } from './payment.service.ts';
+import { resolveDateFilter, formatColomboYMD } from './report.service.ts';
+import { parseOrderStructuredNotes } from './order.service.ts';
+
+function resolveTownName(city?: string | null, address?: string | null): string {
+  const toTitle = (s: string) =>
+    s
+      .trim()
+      .toLowerCase()
+      .replace(/\b\w/g, (ch) => ch.toUpperCase());
+
+  if (city && city.trim()) {
+    return toTitle(city);
+  }
+  if (address && address.trim()) {
+    const parts = address
+      .split(',')
+      .map((x) => x.trim())
+      .filter(Boolean);
+    if (parts.length > 0) {
+      return toTitle(parts[parts.length - 1]);
+    }
+  }
+  return 'Unassigned';
+}
 
 export class CustomerService {
   /**
@@ -49,6 +73,14 @@ export class CustomerService {
           select: {
             totalAmount: true,
             paidAmount: true,
+            isReturnBill: true,
+            paymentMethod: true,
+            payments: {
+              select: {
+                method: true,
+                amount: true,
+              },
+            },
           },
         },
       },
@@ -59,11 +91,31 @@ export class CustomerService {
     // Reconcile and calculate live dynamic debt for each customer,
     // preserving any opening / initial ledger balance recorded on customer profile.
     return customers.map((c) => {
-      const liveDebt = c.orders.reduce(
-        (sum, o) => sum + Math.max(0, (Number(o.totalAmount) || 0) - (Number(o.paidAmount) || 0)),
-        0
-      );
-      const reconciledDebt = Math.round(liveDebt * 100) / 100;
+      let positiveInvoiceDue = 0;
+      let totalReturnCreditAppliedToOrders = 0;
+      let totalCreditReturnBills = 0;
+
+      for (const o of c.orders) {
+        const amt = Number(o.totalAmount) || 0;
+        const paid = Number(o.paidAmount) || 0;
+        const isRet = Boolean(o.isReturnBill || amt < 0);
+        if (isRet) {
+          const method = String(o.paymentMethod || '').toUpperCase();
+          if (method !== 'CASH') {
+            totalCreditReturnBills += Math.abs(amt);
+          }
+        } else {
+          positiveInvoiceDue += Math.max(0, amt - paid);
+          for (const p of (o.payments || [])) {
+            if (String(p.method || '').toUpperCase() === 'RETURN_CREDIT') {
+              totalReturnCreditAppliedToOrders += Math.max(0, Number(p.amount) || 0);
+            }
+          }
+        }
+      }
+
+      const unappliedReturnCredit = Math.max(0, Math.round((totalCreditReturnBills - totalReturnCreditAppliedToOrders) * 100) / 100);
+      const reconciledDebt = Math.max(0, Math.round((positiveInvoiceDue - unappliedReturnCredit) * 100) / 100);
       const storedBal = Math.round((Number(c.outstandingBalance) || 0) * 100) / 100;
       // Stored balance accounts for opening due balance; effective debt preserves this ledger without wiping.
       const effectiveDue = Math.max(storedBal, reconciledDebt);
@@ -74,6 +126,14 @@ export class CustomerService {
         outstandingBalance: effectiveDue,
         totalOutstandingDue: effectiveDue,
       };
+    }).sort((a, b) => {
+      const aTown = (a.city || '').trim();
+      const bTown = (b.city || '').trim();
+      if (!aTown && bTown) return 1;
+      if (aTown && !bTown) return -1;
+      const townCmp = aTown.localeCompare(bTown, undefined, { sensitivity: 'base' });
+      if (townCmp !== 0) return townCmp;
+      return a.name.localeCompare(b.name, undefined, { sensitivity: 'base' });
     });
   }
 
@@ -114,14 +174,39 @@ export class CustomerService {
 
     const allActiveOrders = await prisma.order.findMany({
       where: { customerId: Number(id), status: { not: 'CANCELLED' } },
-      select: { totalAmount: true, paidAmount: true },
+      select: {
+        totalAmount: true,
+        paidAmount: true,
+        isReturnBill: true,
+        paymentMethod: true,
+        payments: {
+          select: { method: true, amount: true },
+        },
+      },
     });
 
-    const liveDebt = allActiveOrders.reduce(
-      (sum, o) => sum + Math.max(0, (Number(o.totalAmount) || 0) - (Number(o.paidAmount) || 0)),
-      0
-    );
-    const reconciledDebt = Math.round(liveDebt * 100) / 100;
+    let positiveInvoiceDue = 0;
+    let totalReturnCreditAppliedToOrders = 0;
+    let totalCreditReturnBills = 0;
+    for (const o of allActiveOrders) {
+      const amt = Number(o.totalAmount) || 0;
+      const paid = Number(o.paidAmount) || 0;
+      const isRet = Boolean(o.isReturnBill || amt < 0);
+      if (isRet) {
+        if (String(o.paymentMethod || '').toUpperCase() !== 'CASH') {
+          totalCreditReturnBills += Math.abs(amt);
+        }
+      } else {
+        positiveInvoiceDue += Math.max(0, amt - paid);
+        for (const p of (o.payments || [])) {
+          if (String(p.method || '').toUpperCase() === 'RETURN_CREDIT') {
+            totalReturnCreditAppliedToOrders += Math.max(0, Number(p.amount) || 0);
+          }
+        }
+      }
+    }
+    const unappliedReturnCredit = Math.max(0, Math.round((totalCreditReturnBills - totalReturnCreditAppliedToOrders) * 100) / 100);
+    const reconciledDebt = Math.max(0, Math.round((positiveInvoiceDue - unappliedReturnCredit) * 100) / 100);
     const storedBal = Math.round((Number(customer.outstandingBalance) || 0) * 100) / 100;
 
     // Only update stored balance if open active invoices exceed stored balance,
@@ -197,6 +282,8 @@ export class CustomerService {
     const sanitizedCreditLimit = Math.max(0, Number(data.creditLimit) || 0);
     const sanitizedOutstandingBalance = Number(data.outstandingBalance) || 0;
 
+    const resolvedCity = resolveTownName(data.city, data.address);
+
     return prisma.customer.create({
       data: {
         name: data.name.trim().slice(0, 100),
@@ -204,7 +291,7 @@ export class CustomerService {
         type: data.type || CustomerType.RETAIL,
         email: cleanEmail,
         address: data.address?.trim() ? data.address.trim().slice(0, 255) : null,
-        city: data.city?.trim() ? data.city.trim().slice(0, 100) : null,
+        city: resolvedCity !== 'Unassigned' ? resolvedCity.slice(0, 100) : null,
         creditLimit: sanitizedCreditLimit,
         outstandingBalance: sanitizedOutstandingBalance,
         notes: data.notes?.trim() ? data.notes.trim().slice(0, 500) : null,
@@ -413,6 +500,460 @@ export class CustomerService {
 
     await prisma.customer.delete({ where: { id: Number(id) } });
     return { success: true, message: 'Customer deleted successfully.' };
+  }
+
+  /**
+   * Town-Grouped Monthly Sales & Reconciled Outstanding Summary (Customers Section).
+   * - Towns sorted strictly ASC (with 'Unassigned' placed at the bottom).
+   * - Shops under each Town sorted strictly ASC.
+   * - Aggregated strictly by customerId using Asia/Colombo month boundaries.
+   */
+  async getTownGroupedMonthlySummary(params: {
+    month?: number;
+    year?: number;
+    withOutstandingOnly?: boolean;
+    search?: string;
+    type?: CustomerType;
+  } = {}) {
+    try {
+      await PaymentService.reconcileMaturedCheques();
+    } catch (err) {
+      console.error('[CustomerService.getTownGroupedMonthlySummary] Warning: reconcileMaturedCheques failed:', err);
+    }
+
+    const dateFilter = resolveDateFilter({
+      month: params.month,
+      year: params.year,
+    });
+    const { startDate, endDate } = dateFilter;
+
+    const customers = await prisma.customer.findMany({
+      where: {
+        isActive: true,
+        ...(params.type ? { type: params.type } : {}),
+      },
+      select: {
+        id: true,
+        name: true,
+        phone: true,
+        type: true,
+        email: true,
+        address: true,
+        city: true,
+        creditLimit: true,
+        outstandingBalance: true,
+        nic: true,
+        repId: true,
+        rep: { select: { id: true, name: true } },
+        orders: {
+          where: { status: { not: OrderStatus.CANCELLED } },
+          select: {
+            id: true,
+            invoiceNumber: true,
+            totalAmount: true,
+            paidAmount: true,
+            isReturnBill: true,
+            returnCreditApplied: true,
+            paymentMethod: true,
+            notes: true,
+            createdAt: true,
+            updatedAt: true,
+            payments: {
+              select: { method: true, amount: true },
+            },
+          },
+          orderBy: { createdAt: 'desc' },
+        },
+      },
+    });
+
+    const round2 = (v: number) => Math.round((Number(v) || 0) * 100) / 100;
+    const cleanSearch = String(params.search || '').trim().toLowerCase();
+
+    const shopRows = customers.map((c) => {
+      let positiveInvoiceDue = 0;
+      let totalReturnCreditAppliedToOrders = 0;
+      let totalCreditReturnBills = 0;
+
+      let monthlyGrossSales = 0;
+      let monthlyReturns = 0;
+      let monthlyPaid = 0;
+      let monthlyOrderCount = 0;
+      const seenReturnIds = new Set<string>();
+
+      for (const o of c.orders) {
+        const amt = Number(o.totalAmount) || 0;
+        const paid = Number(o.paidAmount) || 0;
+        const isRet = Boolean(o.isReturnBill || amt < 0);
+        const returnCreditOnOrder = (o.payments || [])
+          .filter((p) => String(p.method || '').toUpperCase() === 'RETURN_CREDIT')
+          .reduce((s, p) => s + Math.max(0, Number(p.amount) || 0), 0);
+
+        if (isRet) {
+          if (String(o.paymentMethod || '').toUpperCase() !== 'CASH') {
+            totalCreditReturnBills += Math.abs(amt);
+          }
+        } else {
+          positiveInvoiceDue += Math.max(0, amt - paid);
+          totalReturnCreditAppliedToOrders += returnCreditOnOrder;
+        }
+
+        // Monthly activity check (Asia/Colombo month boundaries)
+        const inMonth = o.createdAt >= startDate && o.createdAt <= endDate;
+        if (inMonth) {
+          monthlyOrderCount += 1;
+          if (isRet) {
+            monthlyReturns += Math.abs(amt);
+          } else {
+            const parsed = parseOrderStructuredNotes(o.notes);
+            const originalBilled = parsed.originalTotalAmount !== undefined ? Number(parsed.originalTotalAmount) : amt;
+            monthlyGrossSales += originalBilled;
+            monthlyPaid += Math.max(0, round2(paid - returnCreditOnOrder));
+          }
+        }
+
+        // Inline returns recorded in notes whose returnDate falls inside the selected month
+        if (!isRet && o.notes && o.notes.includes('returns')) {
+          const parsed = parseOrderStructuredNotes(o.notes);
+          if (Array.isArray(parsed.returns)) {
+            for (const ret of parsed.returns) {
+              const retId = ret.returnId || `${o.id}-${ret.returnDate}`;
+              if (seenReturnIds.has(retId)) continue;
+              const retDate = new Date(ret.returnDate || o.updatedAt || o.createdAt);
+              if (!isNaN(retDate.getTime()) && retDate >= startDate && retDate <= endDate) {
+                seenReturnIds.add(retId);
+                monthlyReturns += Number(ret.totalReturnRefund || 0);
+              }
+            }
+          }
+        }
+      }
+
+      const unappliedReturnCredit = Math.max(0, round2(totalCreditReturnBills - totalReturnCreditAppliedToOrders));
+      const reconciledDebt = Math.max(0, round2(positiveInvoiceDue - unappliedReturnCredit));
+      const storedBal = round2(Number(c.outstandingBalance) || 0);
+      const liveOutstanding = round2(Math.max(storedBal, reconciledDebt));
+
+      const monthlyNetSales = Math.max(0, round2(monthlyGrossSales - monthlyReturns));
+      const townName = resolveTownName(c.city, c.address);
+
+      return {
+        id: c.id,
+        name: c.name,
+        phone: c.phone,
+        type: c.type,
+        address: c.address || '',
+        city: c.city || '',
+        town: townName,
+        creditLimit: round2(Number(c.creditLimit) || 0),
+        repName: c.rep?.name || '-',
+        monthlyOrderCount,
+        monthlySales: monthlyNetSales,
+        monthlyReturns: round2(monthlyReturns),
+        monthlyPaid: round2(monthlyPaid),
+        outstandingBalance: liveOutstanding,
+      };
+    });
+
+    // Apply filters
+    let filtered = shopRows;
+    if (params.withOutstandingOnly) {
+      filtered = filtered.filter((s) => s.outstandingBalance > 0.01);
+    }
+    if (cleanSearch) {
+      filtered = filtered.filter((s) =>
+        [s.town, s.name, s.phone, s.address]
+          .filter(Boolean)
+          .some((f) => String(f).toLowerCase().includes(cleanSearch))
+      );
+    }
+
+    // Group strictly by Town (case-insensitive normalization while preserving display label)
+    const townMap = new Map<string, {
+      town: string;
+      isUnassigned: boolean;
+      shops: typeof filtered;
+      shopCount: number;
+      monthlySales: number;
+      monthlyReturns: number;
+      monthlyPaid: number;
+      totalOutstanding: number;
+    }>();
+
+    for (const shop of filtered) {
+      const isUnassigned = shop.town === 'Unassigned';
+      const key = isUnassigned ? '__UNASSIGNED__' : shop.town.toLowerCase();
+      if (!townMap.has(key)) {
+        townMap.set(key, {
+          town: shop.town,
+          isUnassigned,
+          shops: [],
+          shopCount: 0,
+          monthlySales: 0,
+          monthlyReturns: 0,
+          monthlyPaid: 0,
+          totalOutstanding: 0,
+        });
+      }
+      const grp = townMap.get(key)!;
+      grp.shops.push(shop);
+      grp.shopCount += 1;
+      grp.monthlySales = round2(grp.monthlySales + shop.monthlySales);
+      grp.monthlyReturns = round2(grp.monthlyReturns + shop.monthlyReturns);
+      grp.monthlyPaid = round2(grp.monthlyPaid + shop.monthlyPaid);
+      grp.totalOutstanding = round2(grp.totalOutstanding + shop.outstandingBalance);
+    }
+
+    // Sort Towns ASC (with Unassigned at the bottom) and Shops ASC within each Town
+    const towns = Array.from(townMap.values()).sort((a, b) => {
+      if (a.isUnassigned !== b.isUnassigned) return a.isUnassigned ? 1 : -1;
+      return a.town.localeCompare(b.town, undefined, { sensitivity: 'base' });
+    });
+
+    for (const t of towns) {
+      t.shops.sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }));
+    }
+
+    const summary = {
+      totalTowns: towns.length,
+      totalShops: filtered.length,
+      shopsWithOutstanding: filtered.filter((s) => s.outstandingBalance > 0.01).length,
+      monthlySales: round2(filtered.reduce((s, x) => s + x.monthlySales, 0)),
+      monthlyReturns: round2(filtered.reduce((s, x) => s + x.monthlyReturns, 0)),
+      monthlyPaid: round2(filtered.reduce((s, x) => s + x.monthlyPaid, 0)),
+      totalOutstanding: round2(filtered.reduce((s, x) => s + x.outstandingBalance, 0)),
+    };
+
+    return {
+      dateFilter: {
+        startDate: formatColomboYMD(startDate),
+        endDate: formatColomboYMD(endDate),
+        presetLabel: dateFilter.presetLabel,
+      },
+      summary,
+      towns,
+    };
+  }
+
+  /**
+   * Detailed Shop Ledger for the Slide-Over Side Drawer:
+   * Returns itemized invoices (highlighting unpaid/partial) and return/credit records
+   * for a specific customerId, plus selected month totals.
+   */
+  async getCustomerMonthlyLedger(customerId: number, params: { month?: number; year?: number } = {}) {
+    const id = Number(customerId);
+    if (!id || isNaN(id)) {
+      throw new HttpException(400, 'Invalid customer ID');
+    }
+
+    const dateFilter = resolveDateFilter({ month: params.month, year: params.year });
+    const { startDate, endDate } = dateFilter;
+
+    const customer = await prisma.customer.findUnique({
+      where: { id },
+      select: {
+        id: true,
+        name: true,
+        phone: true,
+        type: true,
+        address: true,
+        city: true,
+        creditLimit: true,
+        outstandingBalance: true,
+        rep: { select: { id: true, name: true } },
+        orders: {
+          where: { status: { not: OrderStatus.CANCELLED } },
+          select: {
+            id: true,
+            invoiceNumber: true,
+            totalAmount: true,
+            subtotal: true,
+            discount: true,
+            paidAmount: true,
+            isReturnBill: true,
+            returnCreditApplied: true,
+            refundedCashAmount: true,
+            paymentMethod: true,
+            status: true,
+            notes: true,
+            createdAt: true,
+            updatedAt: true,
+            payments: {
+              select: { id: true, method: true, amount: true, reference: true, createdAt: true },
+            },
+          },
+          orderBy: { createdAt: 'desc' },
+        },
+      },
+    });
+
+    if (!customer) {
+      throw new HttpException(404, 'Customer record not found');
+    }
+
+    const round2 = (v: number) => Math.round((Number(v) || 0) * 100) / 100;
+
+    let positiveInvoiceDue = 0;
+    let totalReturnCreditAppliedToOrders = 0;
+    let totalCreditReturnBills = 0;
+
+    let monthlyGrossSales = 0;
+    let monthlyReturns = 0;
+    let monthlyPaid = 0;
+    const seenReturnIds = new Set<string>();
+
+    const invoices: Array<{
+      id: number;
+      invoiceNumber: string;
+      date: string;
+      netAmount: number;
+      paidAmount: number;
+      returnCreditApplied: number;
+      dueAmount: number;
+      status: string;
+      paymentMethod: string;
+      inSelectedMonth: boolean;
+    }> = [];
+
+    const returnRecords: Array<{
+      id: string;
+      invoiceNumber: string;
+      date: string;
+      type: 'RETURN_BILL' | 'INLINE_RETURN';
+      amount: number;
+      creditApplied: number;
+      cashRefunded: number;
+      reason: string;
+      inSelectedMonth: boolean;
+    }> = [];
+
+    for (const o of customer.orders) {
+      const amt = Number(o.totalAmount) || 0;
+      const paid = Number(o.paidAmount) || 0;
+      const isRet = Boolean(o.isReturnBill || amt < 0);
+      const inMonth = o.createdAt >= startDate && o.createdAt <= endDate;
+      const returnCreditOnOrder = (o.payments || [])
+        .filter((p) => String(p.method || '').toUpperCase() === 'RETURN_CREDIT')
+        .reduce((s, p) => s + Math.max(0, Number(p.amount) || 0), 0);
+
+      if (isRet) {
+        const absVal = Math.abs(amt);
+        const method = String(o.paymentMethod || '').toUpperCase();
+        const cashRef = Number(o.refundedCashAmount || 0);
+        const creditApp = method === 'CASH' ? 0 : round2(Number(o.returnCreditApplied || Math.max(0, absVal - cashRef)));
+        if (method !== 'CASH') {
+          totalCreditReturnBills += absVal;
+        }
+        if (inMonth) {
+          monthlyReturns += absVal;
+        }
+        const parsed = parseOrderStructuredNotes(o.notes);
+        returnRecords.push({
+          id: `rb-${o.id}`,
+          invoiceNumber: o.invoiceNumber || `INV${o.id}`,
+          date: formatColomboYMD(o.createdAt),
+          type: 'RETURN_BILL',
+          amount: round2(absVal),
+          creditApplied: creditApp,
+          cashRefunded: round2(cashRef),
+          reason: parsed.userNotes || 'Return Invoice / Credit Note',
+          inSelectedMonth: inMonth,
+        });
+      } else {
+        const due = Math.max(0, round2(amt - paid));
+        positiveInvoiceDue += due;
+        totalReturnCreditAppliedToOrders += returnCreditOnOrder;
+        const actualPaid = Math.max(0, round2(paid - returnCreditOnOrder));
+
+        if (inMonth) {
+          const parsed = parseOrderStructuredNotes(o.notes);
+          const originalBilled = parsed.originalTotalAmount !== undefined ? Number(parsed.originalTotalAmount) : amt;
+          monthlyGrossSales += originalBilled;
+          monthlyPaid += actualPaid;
+        }
+
+        invoices.push({
+          id: o.id,
+          invoiceNumber: o.invoiceNumber || `INV${o.id}`,
+          date: formatColomboYMD(o.createdAt),
+          netAmount: round2(amt),
+          paidAmount: round2(paid),
+          returnCreditApplied: round2(returnCreditOnOrder),
+          dueAmount: due,
+          status: o.status,
+          paymentMethod: o.paymentMethod || 'CASH',
+          inSelectedMonth: inMonth,
+        });
+
+        // Inline returns in notes
+        if (o.notes && o.notes.includes('returns')) {
+          const parsed = parseOrderStructuredNotes(o.notes);
+          if (Array.isArray(parsed.returns)) {
+            for (const ret of parsed.returns) {
+              const retId = ret.returnId || `${o.id}-${ret.returnDate}`;
+              if (seenReturnIds.has(retId)) continue;
+              seenReturnIds.add(retId);
+              const retDate = new Date(ret.returnDate || o.updatedAt || o.createdAt);
+              const retInMonth = !isNaN(retDate.getTime()) && retDate >= startDate && retDate <= endDate;
+              const retAmt = Number(ret.totalReturnRefund || 0);
+              if (retInMonth) {
+                monthlyReturns += retAmt;
+              }
+              returnRecords.push({
+                id: String(retId),
+                invoiceNumber: o.invoiceNumber || `INV${o.id}`,
+                date: formatColomboYMD(retDate),
+                type: 'INLINE_RETURN',
+                amount: round2(retAmt),
+                creditApplied: round2(Number(ret.creditDueAdjustment ?? (retAmt - Number(ret.cashRefundAmount || 0)))),
+                cashRefunded: round2(Number(ret.cashRefundAmount || 0)),
+                reason: ret.reason || 'Item Return',
+                inSelectedMonth: retInMonth,
+              });
+            }
+          }
+        }
+      }
+    }
+
+    const unappliedReturnCredit = Math.max(0, round2(totalCreditReturnBills - totalReturnCreditAppliedToOrders));
+    const reconciledDebt = Math.max(0, round2(positiveInvoiceDue - unappliedReturnCredit));
+    const storedBal = round2(Number(customer.outstandingBalance) || 0);
+    const liveOutstanding = round2(Math.max(storedBal, reconciledDebt));
+
+    // Sort invoices: unpaid/due > 0 first, then newest date first
+    invoices.sort((a, b) => {
+      const aHasDue = a.dueAmount > 0.01 ? 0 : 1;
+      const bHasDue = b.dueAmount > 0.01 ? 0 : 1;
+      if (aHasDue !== bHasDue) return aHasDue - bHasDue;
+      return b.date.localeCompare(a.date);
+    });
+
+    returnRecords.sort((a, b) => b.date.localeCompare(a.date));
+
+    return {
+      customer: {
+        id: customer.id,
+        name: customer.name,
+        phone: customer.phone,
+        type: customer.type,
+        address: customer.address || '',
+        city: customer.city || '',
+        town: resolveTownName(customer.city, customer.address),
+        creditLimit: round2(Number(customer.creditLimit) || 0),
+        repName: customer.rep?.name || '-',
+        outstandingBalance: liveOutstanding,
+      },
+      monthSummary: {
+        presetLabel: dateFilter.presetLabel,
+        monthlySales: Math.max(0, round2(monthlyGrossSales - monthlyReturns)),
+        monthlyReturns: round2(monthlyReturns),
+        monthlyPaid: round2(monthlyPaid),
+        outstandingBalance: liveOutstanding,
+      },
+      invoices,
+      returnRecords,
+    };
   }
 }
 

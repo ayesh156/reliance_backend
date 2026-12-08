@@ -224,3 +224,51 @@ export const getCustomerStatement = async (req: Request, res: Response, next: Ne
     next(err);
   }
 };
+
+/**
+ * GET /api/customers/monthly-summary
+ * Town-grouped monthly sales & reconciled outstanding summary (Town ASC, Shop ASC)
+ */
+export const getTownGroupedMonthlySummary = async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const month = req.query.month ? Number(req.query.month) : undefined;
+    const year = req.query.year ? Number(req.query.year) : undefined;
+    const withOutstandingOnly = String(req.query.withOutstandingOnly || 'false').toLowerCase() === 'true';
+    const search = typeof req.query.search === 'string' ? req.query.search.trim().slice(0, 100) : undefined;
+    const rawType = typeof req.query.type === 'string' ? req.query.type.toUpperCase() : undefined;
+    const type = (rawType && Object.values(CustomerType).includes(rawType as CustomerType))
+      ? (rawType as CustomerType)
+      : undefined;
+
+    const data = await customerService.getTownGroupedMonthlySummary({
+      month,
+      year,
+      withOutstandingOnly,
+      search,
+      type,
+    });
+    sendSuccess(res, data);
+  } catch (err) {
+    next(err);
+  }
+};
+
+/**
+ * GET /api/customers/:id/monthly-ledger
+ * Detailed shop invoices & return/credit records for the Slide-Over Side Drawer
+ */
+export const getCustomerMonthlyLedger = async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const rawId = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id;
+    const customerId = parseInt(String(rawId), 10);
+    if (!customerId || isNaN(customerId) || customerId <= 0) {
+      return res.status(400).json({ error: 'Valid positive customer ID is required' });
+    }
+    const month = req.query.month ? Number(req.query.month) : undefined;
+    const year = req.query.year ? Number(req.query.year) : undefined;
+    const ledger = await customerService.getCustomerMonthlyLedger(customerId, { month, year });
+    sendSuccess(res, ledger);
+  } catch (err) {
+    next(err);
+  }
+};
