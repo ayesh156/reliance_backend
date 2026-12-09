@@ -109,6 +109,7 @@ export class InvoicePdfService {
       method: string;
       amount: number;
       reference?: string;
+      isReturned?: boolean;
     }
     const pdfPayments: PdfPaymentHistoryEntry[] = [];
     if (Array.isArray(order.payments) && order.payments.length > 0) {
@@ -127,11 +128,21 @@ export class InvoicePdfService {
             ref = `Mat: ${matDate}`;
           }
         }
+        const chqStatus = String(p.chequeStatus || '').toUpperCase();
+        const isReturned = pMethod === 'CHEQUE' && chqStatus === 'BOUNCED';
+        const chqDesc = p.chequeDescription ? String(p.chequeDescription).trim() : '';
+        if (isReturned) {
+          ref = ref ? `${ref} [RETURNED]` : '[RETURNED]';
+        }
+        if (chqDesc) {
+          ref = ref ? `${ref} - ${chqDesc}` : chqDesc;
+        }
         pdfPayments.push({
           dateTimeStr: dateStr,
           method: pMethod,
           amount: Number(p.amount) || 0,
           reference: ref,
+          isReturned,
         });
       });
     }
@@ -825,6 +836,16 @@ export class InvoicePdfService {
 
           curY += payRowHeight;
         });
+
+        const returnedChqSum = pdfPayments.filter((p) => p.isReturned).reduce((s, p) => s + p.amount, 0);
+        if (returnedChqSum > 0) {
+          curY = ensureSpace(16, () => drawPaymentContinuationHeader());
+          doc.fontSize(7.5).font('Helvetica-Bold').fillColor('#b91c1c')
+            .text('  • Returned Cheque(s) (Added to Due)', colDescX, curY, { width: colDescWidth, align: 'left' });
+          doc.fontSize(7.5).font('Helvetica-Bold').fillColor('#b91c1c')
+            .text(`Rs ${returnedChqSum.toLocaleString('en-LK', { minimumFractionDigits: 2 })}`, colAmtX, curY, { width: colAmtWidth, align: 'right', lineBreak: false });
+          curY += 14;
+        }
         curY += 2;
       }
 

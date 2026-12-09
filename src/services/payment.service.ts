@@ -12,6 +12,7 @@ export interface EditPaymentDTO {
   type?: 'customer' | 'supplier';
   chequeDate?: string | Date;
   chequeStatus?: ChequeStatus | string;
+  chequeDescription?: string;
 }
 
 export class PaymentService {
@@ -356,6 +357,9 @@ export class PaymentService {
             createdAt: resolvedDate,
             ...(resolvedChequeDate !== undefined ? { chequeDate: resolvedChequeDate } : {}),
             ...(resolvedChequeStatus !== undefined ? { chequeStatus: resolvedChequeStatus } : {}),
+            ...(data.chequeDescription !== undefined
+              ? { chequeDescription: data.chequeDescription?.trim() || null }
+              : {}),
           },
         });
 
@@ -563,6 +567,7 @@ export class PaymentService {
           where: { id: paymentId },
           data: {
             chequeStatus: ChequeStatus.BOUNCED,
+            chequeDescription: cancelReason,
             reference: `${orderPayment.reference || 'Cheque'} [CANCELLED: ${cancelReason}]`,
           },
         });
@@ -778,6 +783,401 @@ export class PaymentService {
     return {
       reconciledCount: reconciledIds.length,
       reconciledIds,
+    };
+  }
+
+  /**
+   * Parses an OrderPayment cheque reference string into clean cheque number & bank name,
+   * stripping any duplicate prefixes (e.g. "Chq #Chq #549213") or bracketed audit tags.
+   */
+  private static parseChequeReference(reference?: string | null): {
+    chequeNumber: string;
+    bankName: string;
+  } {
+    const raw = (reference || '').trim();
+    if (!raw) return { chequeNumber: '-', bankName: '-' };
+
+    // Remove bracketed tags like [CANCELLED: ...] or [Replacement for #...]
+    const withoutTags = raw.replace(/\[[^\]]*\]/g, '').trim();
+
+    // Extract bank name in parentheses: e.g., "(BOC)" or "(Commercial Bank)"
+    const bankMatch = /\(([^)]+)\)/.exec(withoutTags);
+    const bankName = bankMatch ? bankMatch[1].trim() : '-';
+
+    // Strip bank parentheses and repeated "Cheque #" / "Chq #" prefixes
+    let chqPart = withoutTags.replace(/\([^)]*\)/g, '').trim();
+    chqPart = chqPart.replace(/^(?:(?:cheque|chq)\s*#?\s*)+/i, '').trim();
+
+    return {
+      chequeNumber: chqPart || '-',
+      bankName,
+    };
+  }
+
+  /**
+   * Parses a YYYY-MM-DD string into local day start/end boundaries.
+   */
+  private static parseLocalDayBoundary(dateStr: string, endOfDay: boolean): Date | null {
+    const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dateStr.trim());
+    if (m) {
+      const y = Number(m[1]);
+      const mo = Number(m[2]) - 1;
+      const d = Number(m[3]);
+      return endOfDay ? new Date(y, mo, d, 23, 59, 59, 999) : new Date(y, mo, d, 0, 0, 0, 0);
+    }
+    const parsed = new Date(dateStr);
+    if (isNaN(parsed.getTime())) return null;
+    return endOfDay
+      ? new Date(parsed.getFullYear(), parsed.getMonth(), parsed.getDate(), 23, 59, 59, 999)
+      : new Date(parsed.getFullYear(), parsed.getMonth(), parsed.getDate(), 0, 0, 0, 0);
+  }
+
+  /**
+   * Fetches all customer cheque records (including split cheques & bulk settlement cheques)
+   * with rich search, status, date-field, and customer filtering plus executive summary KPIs.
+   */
+  static async getCustomerCheques(filters?: {
+    search?: string;
+    status?: string;
+    dateField?: 'chequeDate' | 'createdAt';
+    startDate?: string;
+    endDate?: string;
+    customerId?: number;
+  }) {
+    const dateField = filters?.dateField === 'createdAt' ? 'createdAt' : 'chequeDate';
+    const startBoundary = filters?.startDate ? this.parseLocalDayBoundary(filters.startDate, false) : null;
+    const endBoundary = filters?.endDate ? this.parseLocalDayBoundary(filters.endDate, true) : null;
+
+    const whereClause: any = {
+      method: 'CHEQUE',
+      order: {
+        status: { not: OrderStatus.CANCELLED },
+        ...(filters?.customerId ? { customerId: Number(filters.customerId) } : {}),
+      },
+    };
+
+    if (startBoundary || endBoundary) {
+      const range: any = {};
+      if (startBoundary) range.gte = startBoundary;
+      if (endBoundary) range.lte = endBoundary;
+      whereClause[dateField] = range;
+    }
+
+    const payments = await prisma.orderPayment.findMany({
+      where: whereClause,
+      include: {
+        order: {
+          select: {
+            id: true,
+            invoiceNumber: true,
+            totalAmount: true,
+            paidAmount: true,
+            status: true,
+            createdAt: true,
+            customerId: true,
+            customerName: true,
+            customerPhone: true,
+            customer: {
+              select: {
+                id: true,
+                name: true,
+                phone: true,
+                address: true,
+                city: true,
+                outstandingBalance: true,
+              },
+            },
+          },
+        },
+        customerReceipt: {
+          select: {
+            id: true,
+            receiptNumber: true,
+          },
+        },
+      },
+      orderBy: [{ chequeDate: 'asc' }, { createdAt: 'desc' }],
+    });
+
+    const now = new Date();
+    const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0, 0);
+    const endOf7Days = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 7, 23, 59, 59, 999);
+    const searchQ = (filters?.search || '').trim().toLowerCase();
+
+    const enrichedAll = payments
+      .map((cp) => {
+        const { chequeNumber, bankName } = this.parseChequeReference(cp.reference);
+        const status = (cp.chequeStatus || ChequeStatus.PENDING) as 'PENDING' | 'CLEARED' | 'BOUNCED';
+        const maturityDate = cp.chequeDate || cp.createdAt;
+        const mDayStart = new Date(maturityDate.getFullYear(), maturityDate.getMonth(), maturityDate.getDate(), 0, 0, 0, 0);
+        const isOverdue = status === 'PENDING' && mDayStart < startOfToday;
+        const daysUntilMaturity = Math.round((mDayStart.getTime() - startOfToday.getTime()) / (1000 * 60 * 60 * 24));
+
+        const customerName = cp.order.customer?.name || cp.order.customerName || 'Walk-in Customer';
+        const customerPhone = cp.order.customer?.phone || cp.order.customerPhone || '-';
+        const invoiceNumber = cp.order.invoiceNumber || `INV${cp.order.id}`;
+
+        return {
+          id: cp.id,
+          orderId: cp.orderId,
+          invoiceNumber,
+          customerId: cp.order.customerId,
+          customerName,
+          customerPhone,
+          customerAddress: cp.order.customer?.address || null,
+          customerCity: cp.order.customer?.city || null,
+          customerCurrentDue: Math.round((Number(cp.order.customer?.outstandingBalance) || 0) * 100) / 100,
+          receiptId: cp.customerReceiptId,
+          receiptNumber: cp.customerReceipt?.receiptNumber || null,
+          chequeNumber,
+          bankName,
+          reference: cp.reference || '',
+          amount: Math.round((Number(cp.amount) || 0) * 100) / 100,
+          chequeStatus: status,
+          chequeDescription: cp.chequeDescription || '',
+          maturityDate: maturityDate.toISOString(),
+          receivedDate: cp.createdAt.toISOString(),
+          isOverdue,
+          daysUntilMaturity,
+          isDueWithin7Days: status === 'PENDING' && maturityDate >= startOfToday && maturityDate <= endOf7Days,
+        };
+      })
+      .filter((item) => {
+        if (!searchQ) return true;
+        const haystacks = [
+          item.chequeNumber,
+          item.bankName,
+          item.reference,
+          item.chequeDescription,
+          item.customerName,
+          item.customerPhone,
+          item.invoiceNumber,
+          `#inv${item.orderId}`,
+          `inv${item.orderId}`,
+          item.receiptNumber || '',
+        ];
+        return haystacks.some((h) => h.toLowerCase().includes(searchQ));
+      });
+
+    // Compute executive summary across search/date/customer filtered set
+    const summary = {
+      totalCount: enrichedAll.length,
+      totalAmount: 0,
+      pendingCount: 0,
+      pendingAmount: 0,
+      clearedCount: 0,
+      clearedAmount: 0,
+      bouncedCount: 0,
+      bouncedAmount: 0,
+      overdueCount: 0,
+      overdueAmount: 0,
+      dueWithin7DaysCount: 0,
+      dueWithin7DaysAmount: 0,
+    };
+
+    for (const item of enrichedAll) {
+      summary.totalAmount += item.amount;
+      if (item.chequeStatus === 'PENDING') {
+        summary.pendingCount += 1;
+        summary.pendingAmount += item.amount;
+      } else if (item.chequeStatus === 'CLEARED') {
+        summary.clearedCount += 1;
+        summary.clearedAmount += item.amount;
+      } else if (item.chequeStatus === 'BOUNCED') {
+        summary.bouncedCount += 1;
+        summary.bouncedAmount += item.amount;
+      }
+      if (item.isOverdue) {
+        summary.overdueCount += 1;
+        summary.overdueAmount += item.amount;
+      }
+      if (item.isDueWithin7Days) {
+        summary.dueWithin7DaysCount += 1;
+        summary.dueWithin7DaysAmount += item.amount;
+      }
+    }
+
+    summary.totalAmount = Math.round(summary.totalAmount * 100) / 100;
+    summary.pendingAmount = Math.round(summary.pendingAmount * 100) / 100;
+    summary.clearedAmount = Math.round(summary.clearedAmount * 100) / 100;
+    summary.bouncedAmount = Math.round(summary.bouncedAmount * 100) / 100;
+    summary.overdueAmount = Math.round(summary.overdueAmount * 100) / 100;
+    summary.dueWithin7DaysAmount = Math.round(summary.dueWithin7DaysAmount * 100) / 100;
+
+    // Apply status tab filter
+    const statusFilter = (filters?.status || 'ALL').toUpperCase();
+    const cheques = enrichedAll.filter((item) => {
+      if (statusFilter === 'ALL') return true;
+      if (statusFilter === 'OVERDUE') return item.isOverdue;
+      return item.chequeStatus === statusFilter;
+    });
+
+    return { summary, cheques };
+  }
+
+  /**
+   * Atomically updates a customer cheque status (PENDING | CLEARED | BOUNCED) and its description.
+   * When transitioning INTO BOUNCED, reverses the cheque's paid credit on the linked invoice
+   * and atomically adds the returned cheque amount back to the customer's outstandingBalance.
+   * Includes an idempotency guard so updating description on an already-BOUNCED cheque never double-charges.
+   */
+  static async updateChequeStatus(
+    paymentId: number,
+    data: { chequeStatus: 'PENDING' | 'CLEARED' | 'BOUNCED' | string; chequeDescription?: string }
+  ) {
+    if (!paymentId || isNaN(paymentId)) {
+      throw new HttpException(400, 'A valid Cheque Payment ID is required.');
+    }
+
+    const rawStatus = String(data.chequeStatus || '').toUpperCase();
+    if (!['PENDING', 'CLEARED', 'BOUNCED'].includes(rawStatus)) {
+      throw new HttpException(400, 'Invalid cheque status. Must be PENDING, CLEARED, or BOUNCED.');
+    }
+    const targetStatus = rawStatus as ChequeStatus;
+
+    return await prisma.$transaction(async (tx) => {
+      const existing = await tx.orderPayment.findUnique({
+        where: { id: paymentId },
+        include: {
+          order: {
+            include: { customer: true },
+          },
+        },
+      });
+
+      if (!existing) {
+        throw new HttpException(404, `Cheque payment #${paymentId} not found.`);
+      }
+      if (existing.method !== 'CHEQUE') {
+        throw new HttpException(400, `Payment #${paymentId} is not a cheque record.`);
+      }
+
+      const previousStatus = (existing.chequeStatus || ChequeStatus.PENDING) as ChequeStatus;
+      const chequeAmt = Math.round((Number(existing.amount) || 0) * 100) / 100;
+      const order = existing.order;
+      const cleanedDesc =
+        data.chequeDescription !== undefined
+          ? data.chequeDescription.trim() || null
+          : existing.chequeDescription;
+
+      let newOrderPaid = Number(order.paidAmount) || 0;
+      let updatedCustomerDue = order.customer ? Number(order.customer.outstandingBalance) || 0 : null;
+
+      // Case A: Transitioning INTO BOUNCED from PENDING or CLEARED
+      if (targetStatus === ChequeStatus.BOUNCED && previousStatus !== ChequeStatus.BOUNCED) {
+        newOrderPaid = Math.max(0, Math.round((newOrderPaid - chequeAmt) * 100) / 100);
+        const orderTotal = Number(order.totalAmount) || 0;
+
+        await tx.order.update({
+          where: { id: order.id },
+          data: {
+            paidAmount: newOrderPaid,
+            status: newOrderPaid >= orderTotal ? OrderStatus.PAID : OrderStatus.PROCESSING,
+            updatedAt: new Date(),
+          },
+        });
+
+        if (order.customerId) {
+          const updatedCustomer = await tx.customer.update({
+            where: { id: order.customerId },
+            data: {
+              outstandingBalance: {
+                increment: chequeAmt,
+              },
+            },
+            select: { outstandingBalance: true },
+          });
+          updatedCustomerDue = Math.round((Number(updatedCustomer.outstandingBalance) || 0) * 100) / 100;
+        }
+      }
+      // Case B: Already BOUNCED -> staying BOUNCED (Idempotency guard: update description only)
+      else if (targetStatus === ChequeStatus.BOUNCED && previousStatus === ChequeStatus.BOUNCED) {
+        // No order.paidAmount or customer.outstandingBalance mutation
+      }
+      // Case C: Restoring FROM BOUNCED back to PENDING or CLEARED
+      else if (previousStatus === ChequeStatus.BOUNCED && targetStatus !== ChequeStatus.BOUNCED) {
+        const orderTotal = Number(order.totalAmount) || 0;
+        const restoredPaid = Math.min(orderTotal, Math.round((newOrderPaid + chequeAmt) * 100) / 100);
+        const appliedDelta = Math.max(0, Math.round((restoredPaid - newOrderPaid) * 100) / 100);
+        newOrderPaid = restoredPaid;
+
+        await tx.order.update({
+          where: { id: order.id },
+          data: {
+            paidAmount: newOrderPaid,
+            status: newOrderPaid >= orderTotal ? OrderStatus.PAID : OrderStatus.PROCESSING,
+            updatedAt: new Date(),
+          },
+        });
+
+        if (order.customerId && appliedDelta > 0) {
+          const currentDue = Number(order.customer?.outstandingBalance) || 0;
+          const nextDue = Math.max(0, Math.round((currentDue - appliedDelta) * 100) / 100);
+          const updatedCustomer = await tx.customer.update({
+            where: { id: order.customerId },
+            data: {
+              outstandingBalance: nextDue,
+            },
+            select: { outstandingBalance: true },
+          });
+          updatedCustomerDue = Math.round((Number(updatedCustomer.outstandingBalance) || 0) * 100) / 100;
+        }
+      }
+      // Case D: PENDING <-> CLEARED (no paidAmount or due adjustment needed)
+
+      const updatedCheque = await tx.orderPayment.update({
+        where: { id: paymentId },
+        data: {
+          chequeStatus: targetStatus,
+          chequeDescription: cleanedDesc,
+        },
+      });
+
+      return {
+        success: true,
+        message:
+          targetStatus === ChequeStatus.BOUNCED && previousStatus !== ChequeStatus.BOUNCED
+            ? `Cheque returned (BOUNCED). Rs. ${chequeAmt.toFixed(2)} added back to customer due balance.`
+            : `Cheque status updated to ${targetStatus}.`,
+        cheque: updatedCheque,
+        orderId: order.id,
+        newPaidAmount: newOrderPaid,
+        customerId: order.customerId,
+        customerOutstandingBalance: updatedCustomerDue,
+      };
+    });
+  }
+
+  /**
+   * Updates only the chequeDescription (@db.Text) on an existing cheque payment record.
+   */
+  static async updateChequeDescription(paymentId: number, chequeDescription: string) {
+    if (!paymentId || isNaN(paymentId)) {
+      throw new HttpException(400, 'A valid Cheque Payment ID is required.');
+    }
+
+    const existing = await prisma.orderPayment.findUnique({
+      where: { id: paymentId },
+    });
+
+    if (!existing) {
+      throw new HttpException(404, `Cheque payment #${paymentId} not found.`);
+    }
+    if (existing.method !== 'CHEQUE') {
+      throw new HttpException(400, `Payment #${paymentId} is not a cheque record.`);
+    }
+
+    const updated = await prisma.orderPayment.update({
+      where: { id: paymentId },
+      data: {
+        chequeDescription: chequeDescription?.trim() || null,
+      },
+    });
+
+    return {
+      success: true,
+      message: 'Cheque description updated.',
+      cheque: updated,
     };
   }
 }

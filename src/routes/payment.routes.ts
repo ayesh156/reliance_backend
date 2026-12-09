@@ -4,6 +4,11 @@ import { verifyToken, requireRole } from '../middleware/auth.middleware.ts';
 
 const router = Router();
 
+// Customer Cheques Management routes
+router.get('/cheques', verifyToken, requireRole('SUPER_ADMIN', 'ADMIN', 'STAFF', 'CASHIER', 'REP'), PaymentController.getCustomerCheques);
+router.patch('/cheques/:id/status', verifyToken, requireRole('SUPER_ADMIN', 'ADMIN', 'STAFF', 'CASHIER'), PaymentController.updateChequeStatus);
+router.patch('/cheques/:id/description', verifyToken, requireRole('SUPER_ADMIN', 'ADMIN', 'STAFF', 'CASHIER'), PaymentController.updateChequeDescription);
+
 // Automated reconciliation route
 router.post('/reconcile-matured', verifyToken, requireRole('ADMIN', 'STAFF', 'CASHIER'), PaymentController.reconcileMaturedCheques);
 

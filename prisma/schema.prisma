@@ -341,11 +341,15 @@ model OrderPayment {
   amount       Float
   method       String        // "CHEQUE", "CARD", "CASH"
   reference    String?       @db.Text // Cheque No / Card Transaction ID
-  chequeDate   DateTime?     // Cheque pass වෙන දිනය
-  chequeStatus ChequeStatus? @default(PENDING)
+  chequeDate        DateTime?     // Cheque pass වෙන දිනය
+  chequeStatus      ChequeStatus? @default(PENDING)
+  chequeDescription String?       @db.Text @map("cheque_description")
   customerReceiptId Int?              @map("customer_receipt_id")
   customerReceipt   CustomerReceipt?  @relation(fields: [customerReceiptId], references: [id], onDelete: SetNull)
   createdAt    DateTime      @default(now())
+
+  @@index([method, chequeStatus])
+  @@index([chequeDate])
   @@map("order_payments")
 }
 

@@ -29,7 +29,7 @@ export class PaymentController {
     try {
       const rawId = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id;
       const paymentId = Number(rawId);
-      const { amount, paymentDate, reference, method, notes, purchaseId, type, chequeDate, chequeStatus } = req.body;
+      const { amount, paymentDate, reference, method, notes, purchaseId, type, chequeDate, chequeStatus, chequeDescription } = req.body;
 
       const result = await PaymentService.editPayment(paymentId, {
         amount: amount !== undefined ? Number(amount) : undefined,
@@ -41,6 +41,7 @@ export class PaymentController {
         type,
         chequeDate,
         chequeStatus,
+        chequeDescription,
       });
 
       return sendSuccess(res, result);
@@ -70,7 +71,7 @@ export class PaymentController {
     try {
       const rawId = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id;
       const paymentId = Number(rawId);
-      const { amount, paymentDate, reference, method, notes, chequeDate, chequeStatus } = req.body;
+      const { amount, paymentDate, reference, method, notes, chequeDate, chequeStatus, chequeDescription } = req.body;
 
       const result = await PaymentService.editPayment(paymentId, {
         amount: amount !== undefined ? Number(amount) : undefined,
@@ -81,6 +82,7 @@ export class PaymentController {
         type: 'customer',
         chequeDate,
         chequeStatus,
+        chequeDescription,
       });
 
       return sendSuccess(res, result);
@@ -166,6 +168,73 @@ export class PaymentController {
         message: 'Matured post-dated cheques reconciled successfully.',
         ...result,
       });
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  /**
+   * GET /payments/cheques
+   * Lists all customer cheques with rich filtering & summary KPIs.
+   */
+  static async getCustomerCheques(req: Request, res: Response, next: NextFunction) {
+    try {
+      const search = typeof req.query.search === 'string' ? req.query.search : undefined;
+      const status = typeof req.query.status === 'string' ? req.query.status : undefined;
+      const dateField = req.query.dateField === 'createdAt' ? 'createdAt' : 'chequeDate';
+      const startDate = typeof req.query.startDate === 'string' ? req.query.startDate : undefined;
+      const endDate = typeof req.query.endDate === 'string' ? req.query.endDate : undefined;
+      const customerId = req.query.customerId ? Number(req.query.customerId) : undefined;
+
+      const result = await PaymentService.getCustomerCheques({
+        search,
+        status,
+        dateField,
+        startDate,
+        endDate,
+        customerId: customerId && !isNaN(customerId) ? customerId : undefined,
+      });
+
+      return sendSuccess(res, result);
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  /**
+   * PATCH /payments/cheques/:id/status
+   * Atomically updates cheque status (PENDING | CLEARED | BOUNCED) & description,
+   * adjusting invoice paidAmount and customer outstandingBalance on return/restore.
+   */
+  static async updateChequeStatus(req: Request, res: Response, next: NextFunction) {
+    try {
+      const rawId = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id;
+      const paymentId = Number(rawId);
+      const { chequeStatus, chequeDescription } = req.body;
+
+      const result = await PaymentService.updateChequeStatus(paymentId, {
+        chequeStatus,
+        chequeDescription,
+      });
+
+      return sendSuccess(res, result);
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  /**
+   * PATCH /payments/cheques/:id/description
+   * Updates only the chequeDescription text field on a cheque payment.
+   */
+  static async updateChequeDescription(req: Request, res: Response, next: NextFunction) {
+    try {
+      const rawId = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id;
+      const paymentId = Number(rawId);
+      const { chequeDescription } = req.body;
+
+      const result = await PaymentService.updateChequeDescription(paymentId, String(chequeDescription ?? ''));
+      return sendSuccess(res, result);
     } catch (err) {
       next(err);
     }

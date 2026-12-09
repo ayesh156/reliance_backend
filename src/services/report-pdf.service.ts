@@ -77,7 +77,7 @@ const MODULE_TITLES: Record<ReportModule, string> = {
   production: 'GARMENT PRODUCTION & PIPELINE AUDIT',
   suppliers: 'SUPPLIERS & GOODS RECEIVED NOTES',
   audit: 'INVOICE MODIFICATIONS & AUDIT',
-  cheques: 'CHEQUE LEDGER & REALIZATION FORECAST',
+  cheques: 'CHEQUE LEDGER',
   expenses: 'EXPENSES & OPERATIONAL OUTFLOWS',
   customers: 'CUSTOMER DIRECTORY & DUE REPORT',
   monthly_invoices: 'MONTH-WISE INVOICE REPORT',
@@ -321,15 +321,16 @@ function getModuleColumns(module: ReportModule, stageFilter?: string): (ColumnDe
 
     case 'cheques':
       return [
-        { header: 'CHQ #', width: 60, key: 'chequeNumber' },
-        { header: 'BANK', width: 70, key: 'bankName' },
-        { header: 'CHQ DATE', width: 65, key: 'chequeDate' },
-        { header: 'INV #', width: 55, key: 'invoiceNumber' },
-        { header: 'CUSTOMER', width: 95, key: 'customerName' },
-        { header: 'AMOUNT', width: 75, align: 'right', key: 'amount', format: (v) => formatCurrency(v).replace('Rs. ', '') },
+        { header: 'CHQ #', width: 52, key: 'chequeNumber' },
+        { header: 'BANK', width: 42, key: 'bankName' },
+        { header: 'CHQ DATE', width: 50, key: 'chequeDate' },
+        { header: 'INV #', width: 38, key: 'invoiceNumber' },
+        { header: 'CUSTOMER', width: 72, key: 'customerName' },
+        { header: 'DESCRIPTION', width: 88.28, key: 'chequeDescription', format: (v, row) => v || row?.description || '-' },
+        { header: 'AMOUNT', width: 56, align: 'right', key: 'amount', format: (v) => formatCurrency(v).replace('Rs. ', '') },
         {
           header: 'STATUS',
-          width: 50,
+          width: 54,
           align: 'center',
           key: 'statusLabel',
           format: (v, row) => {
@@ -337,12 +338,15 @@ function getModuleColumns(module: ReportModule, stageFilter?: string): (ColumnDe
             if (raw === 'REALIZED' || raw === 'CLEARED' || raw === 'COMPLETE') {
               return 'COMPLETE';
             }
+            if (raw === 'BOUNCED' || raw === 'RETURNED') {
+              return 'RETURNED';
+            }
             return raw || '-';
           },
         },
         {
           header: 'ALERT',
-          width: 40.28,
+          width: 58,
           align: 'center',
           key: 'maturityAlert',
           format: (v, row) => {
@@ -547,7 +551,7 @@ function getModuleKpiCards(
       { label: 'TOTAL CHEQUES', value: `${sum.totalChequesCount || 0}` },
       { label: 'PENDING RECEIVABLES', value: formatCurrency(sum.totalPendingAmount) },
       { label: 'REALIZED INFLOW', value: formatCurrency(sum.totalRealizedAmount) },
-      { label: 'BOUNCED CHEQUES', value: `${sum.bounceCount || 0} (${formatCurrency(sum.totalBouncedAmount)})` }
+      { label: 'RETURNED CHEQUES', value: `${sum.bounceCount || 0} (${formatCurrency(sum.totalBouncedAmount)})` }
     );
   } else if (module === 'customers') {
     cards.push(
