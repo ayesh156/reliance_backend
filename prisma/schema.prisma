@@ -68,6 +68,7 @@ model User {
   role              Role       @default(STAFF)
   permissions       String?    @db.LongText
   active            Boolean    @default(true)
+  lastNotificationReadAt DateTime? @map("last_notification_read_at")
   
   assignedCustomers Customer[] @relation("RepCustomers")
   createdOrders     Order[]    @relation("UserOrders")
@@ -909,4 +910,22 @@ model Expense {
   @@index([date])
   @@index([createdById])
   @@map("expenses")
+}
+
+model SystemNotification {
+  id         Int      @id @default(autoincrement())
+  type       String   @default("INVOICE_CREATED") // "INVOICE_CREATED" | "RETURN_BILL_CREATED" | "SALES_ORDER_CREATED"
+  title      String
+  message    String   @db.Text
+  entityType String   @default("INVOICE") @map("entity_type") // "INVOICE" | "SALES_ORDER"
+  entityId   Int?     @map("entity_id")
+  actorId    Int?     @map("actor_id")
+  actorName  String?  @map("actor_name")
+  actorRole  String?  @map("actor_role")
+  amount     Float    @default(0)
+  createdAt  DateTime @default(now()) @map("created_at")
+
+  @@index([createdAt])
+  @@index([type])
+  @@map("system_notifications")
 }

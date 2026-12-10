@@ -3,6 +3,7 @@ import { HttpException } from '../middleware/error.middleware.ts';
 import { SalesOrderStatus } from '@prisma/client';
 import { SalesOrderPdfService } from './sales-order-pdf.service.ts';
 import { broadcastLiveEvent, sseGateway } from '../gateways/sse.gateway.ts';
+import notificationService from './notification.service.ts';
 
 export interface CreateSalesOrderItemInput {
   variantId?: number;
@@ -227,6 +228,34 @@ export class SalesOrderService {
     } catch (sseErr) {
       console.error('[SSE Broadcast] Failed to broadcast order_created after transaction commit:', sseErr);
     }
+
+    // Persist & broadcast lightweight notification for ALL roles (non-blocking)
+    void (async () => {
+      try {
+        const orderNo = salesOrder.orderNumber || `SO-${salesOrder.id}`;
+        const customerLabel = salesOrder.customer?.name || salesOrder.customerName || 'Walk-in Customer';
+        const amt = Math.abs(Number(salesOrder.totalAmount || 0));
+        const formattedAmt = amt.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+        const actorId = salesOrder.userId || data.userId || null;
+        const actorName = salesOrder.user?.name || null;
+        const actorRole = salesOrder.user?.role ? String(salesOrder.user.role) : null;
+        const byLabel = actorName ? ` • by ${actorName}${actorRole ? ` (${actorRole})` : ''}` : '';
+
+        await notificationService.emitAndPersistNotification({
+          type: 'SALES_ORDER_CREATED',
+          title: `New Presales Order #${orderNo} Added`,
+          message: `${customerLabel} • Rs. ${formattedAmt}${byLabel}`,
+          entityType: 'SALES_ORDER',
+          entityId: salesOrder.id,
+          actorId,
+          actorName,
+          actorRole,
+          amount: amt,
+        });
+      } catch (notifErr) {
+        console.error('[SalesOrderService] Notification emit warning:', notifErr);
+      }
+    })();
 
     return salesOrder;
   }

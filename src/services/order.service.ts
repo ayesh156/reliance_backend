@@ -5,6 +5,7 @@ import { InvoicePdfService } from './invoice-pdf.service.ts';
 import { PaymentService } from './payment.service.ts';
 import { broadcastLiveEvent } from '../gateways/sse.gateway.ts';
 import { computeReconciledOrderAmounts } from '../utils/orderLedger.ts';
+import notificationService from './notification.service.ts';
 
 export interface ReturnedItemRecord {
   variantId: number;
@@ -751,6 +752,48 @@ export class OrderService {
       } catch (sseErr) {
         console.error('[SSE Broadcast] Failed to broadcast invoice_created after transaction commit:', sseErr);
       }
+
+      // Persist & broadcast lightweight notification for ALL roles (non-blocking)
+      void (async () => {
+        try {
+          const invNo = createdOrder.invoiceNumber || `INV${createdOrder.id}`;
+          const customerLabel =
+            (createdOrder as any).customer?.name || createdOrder.customerName || 'Walk-in Customer';
+          const amt = Math.abs(Number(createdOrder.totalAmount || 0));
+          const formattedAmt = amt.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+          const actorId = createdOrder.userId || data.userId || null;
+          let actorName = (createdOrder as any).user?.name || null;
+          let actorRole = (createdOrder as any).user?.role ? String((createdOrder as any).user.role) : null;
+
+          if (actorId && (!actorName || !actorRole)) {
+            const actorUser = await prisma.user.findUnique({
+              where: { id: Number(actorId) },
+              select: { name: true, role: true },
+            });
+            if (actorUser) {
+              actorName = actorName || actorUser.name;
+              actorRole = actorRole || String(actorUser.role);
+            }
+          }
+
+          const byLabel = actorName ? ` • by ${actorName}${actorRole ? ` (${actorRole})` : ''}` : '';
+          const isRet = Boolean(createdOrder.isReturnBill || Number(createdOrder.totalAmount) < 0);
+
+          await notificationService.emitAndPersistNotification({
+            type: isRet ? 'RETURN_BILL_CREATED' : 'INVOICE_CREATED',
+            title: isRet ? `Return Bill #${invNo} Recorded` : `New Invoice #${invNo} Generated`,
+            message: `${customerLabel} • Rs. ${formattedAmt}${byLabel}`,
+            entityType: 'INVOICE',
+            entityId: createdOrder.id,
+            actorId,
+            actorName,
+            actorRole,
+            amount: amt,
+          });
+        } catch (notifErr) {
+          console.error('[OrderService] Notification emit warning:', notifErr);
+        }
+      })();
 
       return createdOrder;
     } catch (err: any) {
