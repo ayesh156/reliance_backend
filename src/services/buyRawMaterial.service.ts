@@ -358,16 +358,22 @@ export class BuyRawMaterialService {
       const validCheques = data.cheques.filter((c) => Number(c.amount) > 0);
       if (validCheques.length > 0) {
         paidAmount = validCheques.reduce((sum, c) => sum + Number(c.amount), 0);
-        initialPaymentsList = validCheques.map((c, idx) => ({
-          id: Date.now() + idx,
-          amount: Number(c.amount),
-          method: 'CHEQUE',
-          reference: `Cheque #${c.chequeNumber || ''}${c.bankName ? ` (${c.bankName})` : ''}`.trim() || 'Cheque Payment',
-          chequeNumber: c.chequeNumber,
-          bankName: c.bankName,
-          paymentDate: c.chequeDate ? new Date(c.chequeDate).toISOString() : new Date().toISOString(),
-          createdAt: c.chequeDate ? new Date(c.chequeDate).toISOString() : new Date().toISOString(),
-        }));
+        initialPaymentsList = validCheques.map((c, idx) => {
+          const parsedChqDate = c.chequeDate ? new Date(c.chequeDate) : null;
+          if (!parsedChqDate || isNaN(parsedChqDate.getTime())) {
+            throw new HttpException(400, 'Maturity Date is required for cheque payments.');
+          }
+          return {
+            id: Date.now() + idx,
+            amount: Number(c.amount),
+            method: 'CHEQUE',
+            reference: `Cheque #${c.chequeNumber || ''}${c.bankName ? ` (${c.bankName})` : ''}`.trim() || 'Cheque Payment',
+            chequeNumber: c.chequeNumber,
+            bankName: c.bankName,
+            paymentDate: parsedChqDate.toISOString(),
+            createdAt: parsedChqDate.toISOString(),
+          };
+        });
       }
     }
 
@@ -566,16 +572,22 @@ export class BuyRawMaterialService {
       const validCheques = data.cheques.filter((c) => Number(c.amount) > 0);
       if (validCheques.length > 0) {
         paidAmount = validCheques.reduce((sum, c) => sum + Number(c.amount), 0);
-        updatedPaymentsList = validCheques.map((c, idx) => ({
-          id: Date.now() + idx,
-          amount: Number(c.amount),
-          method: 'CHEQUE',
-          reference: `Cheque #${c.chequeNumber || ''}${c.bankName ? ` (${c.bankName})` : ''}`.trim() || 'Cheque Payment',
-          chequeNumber: c.chequeNumber,
-          bankName: c.bankName,
-          paymentDate: c.chequeDate ? new Date(c.chequeDate).toISOString() : new Date().toISOString(),
-          createdAt: c.chequeDate ? new Date(c.chequeDate).toISOString() : new Date().toISOString(),
-        }));
+        updatedPaymentsList = validCheques.map((c, idx) => {
+          const parsedChqDate = c.chequeDate ? new Date(c.chequeDate) : null;
+          if (!parsedChqDate || isNaN(parsedChqDate.getTime())) {
+            throw new HttpException(400, 'Maturity Date is required for cheque payments.');
+          }
+          return {
+            id: Date.now() + idx,
+            amount: Number(c.amount),
+            method: 'CHEQUE',
+            reference: `Cheque #${c.chequeNumber || ''}${c.bankName ? ` (${c.bankName})` : ''}`.trim() || 'Cheque Payment',
+            chequeNumber: c.chequeNumber,
+            bankName: c.bankName,
+            paymentDate: parsedChqDate.toISOString(),
+            createdAt: parsedChqDate.toISOString(),
+          };
+        });
       }
     }
 

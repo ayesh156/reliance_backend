@@ -1,6 +1,7 @@
 import { prisma } from '../lib/prisma.ts';
 import { HttpException } from '../middleware/error.middleware.ts';
 import { OrderStatus, PurchasePaymentStatus, ChequeStatus } from '@prisma/client';
+import { computeReconciledOrderAmounts } from '../utils/orderLedger.ts';
 
 export interface EditPaymentDTO {
   amount?: number;
@@ -321,13 +322,21 @@ export class PaymentService {
           });
         }
 
-        // 3. Resolve cheque date and status
+        // 3. Resolve cheque date and status (strictly require Maturity Date for CHEQUE payments)
+        const targetMethod = String(data.method || orderPayment.method || '').toUpperCase();
         let resolvedChequeDate: Date | null | undefined = undefined;
         if (data.chequeDate !== undefined) {
           if (data.chequeDate && !isNaN(new Date(data.chequeDate).getTime())) {
             resolvedChequeDate = new Date(data.chequeDate);
           } else {
             resolvedChequeDate = null;
+          }
+        }
+        if (targetMethod === 'CHEQUE') {
+          const effectiveChequeDate =
+            resolvedChequeDate !== undefined ? resolvedChequeDate : orderPayment.chequeDate;
+          if (!effectiveChequeDate || isNaN(new Date(effectiveChequeDate).getTime())) {
+            throw new HttpException(400, 'Maturity Date is required for cheque payments.');
           }
         }
 
@@ -363,13 +372,51 @@ export class PaymentService {
           },
         });
 
+        // 5. Re-sync Order.paidAmount & Order.status from all valid non-BOUNCED OrderPayment rows
+        //    so even zero-delta edits (e.g. realizing a cheque or fixing legacy sync) heal the order.
+        const freshOrder = await tx.order.findUnique({
+          where: { id: orderPayment.orderId },
+          include: { payments: true },
+        });
+        let finalPaidAmount = newPaidAmount;
+        if (freshOrder) {
+          const reconciled = computeReconciledOrderAmounts({
+            totalAmount: freshOrder.totalAmount,
+            paidAmount: Math.max(0, newPaidAmount),
+            subtotal: freshOrder.subtotal,
+            discount: freshOrder.discount,
+            isReturnBill: freshOrder.isReturnBill,
+            notes: freshOrder.notes,
+            payments: freshOrder.payments,
+          });
+          finalPaidAmount = reconciled.effectivePaid;
+          const targetStatus =
+            reconciled.effectiveDue <= 0.01 ? OrderStatus.PAID : OrderStatus.PROCESSING;
+
+          if (
+            Math.abs(reconciled.effectiveTotal - Number(freshOrder.totalAmount)) > 0.01 ||
+            Math.abs(reconciled.effectivePaid - Number(freshOrder.paidAmount)) > 0.01 ||
+            freshOrder.status !== targetStatus
+          ) {
+            await tx.order.update({
+              where: { id: freshOrder.id },
+              data: {
+                totalAmount: reconciled.effectiveTotal,
+                paidAmount: reconciled.effectivePaid,
+                status: targetStatus,
+                updatedAt: new Date(),
+              },
+            });
+          }
+        }
+
         return {
           success: true,
           type: 'customer',
           message: `Payment updated successfully.`,
           updatedPayment,
           delta,
-          newPaidAmount,
+          newPaidAmount: finalPaidAmount,
           customerId: orderPayment.order.customerId,
           orderId: orderPayment.orderId,
         };
@@ -583,7 +630,13 @@ export class PaymentService {
         replacementAmount = Math.max(0, Math.round(Number(data.replacement.amount) * 100) / 100);
         const repChqNo = data.replacement.chequeNumber.trim();
         const repBank = (data.replacement.bankName || '').trim();
-        const repDate = data.replacement.chequeDate ? new Date(data.replacement.chequeDate) : new Date();
+        if (!data.replacement.chequeDate) {
+          throw new HttpException(400, 'Maturity Date is required for cheque payments.');
+        }
+        const repDate = new Date(data.replacement.chequeDate);
+        if (isNaN(repDate.getTime())) {
+          throw new HttpException(400, 'Maturity Date is required for cheque payments.');
+        }
 
         replacementPayment = await tx.orderPayment.create({
           data: {
@@ -591,7 +644,7 @@ export class PaymentService {
             amount: replacementAmount,
             method: 'CHEQUE',
             reference: `Cheque #${repChqNo}${repBank ? ` (${repBank})` : ''}${paymentId ? ` [Replacement for #${paymentId}]` : ''}`,
-            chequeDate: isNaN(repDate.getTime()) ? new Date() : repDate,
+            chequeDate: repDate,
             chequeStatus: ChequeStatus.PENDING,
             createdAt: new Date(),
           },
@@ -775,6 +828,54 @@ export class PaymentService {
                 data: { notes: updatedNotes },
               });
             }
+          }
+        }
+      }
+
+      // 3. Synchronize Order.totalAmount, Order.paidAmount, Order.status, and Customer.outstandingBalance
+      //    for every order touched by matured cheques so realized cheques never leave paidAmount = 0.
+      const touchedOrderIds = Array.from(new Set(maturedPayments.map((cp) => cp.orderId)));
+      for (const oid of touchedOrderIds) {
+        const ord = await tx.order.findUnique({
+          where: { id: oid },
+          include: {
+            payments: true,
+            customer: { select: { id: true, outstandingBalance: true } },
+          },
+        });
+        if (!ord) continue;
+
+        const reconciled = computeReconciledOrderAmounts({
+          totalAmount: ord.totalAmount,
+          paidAmount: ord.paidAmount,
+          subtotal: ord.subtotal,
+          discount: ord.discount,
+          isReturnBill: ord.isReturnBill,
+          notes: ord.notes,
+          payments: ord.payments,
+        });
+
+        const targetStatus =
+          reconciled.effectiveDue <= 0.01 ? OrderStatus.PAID : ord.status;
+
+        if (reconciled.needsOrderSync || ord.status !== targetStatus) {
+          await tx.order.update({
+            where: { id: ord.id },
+            data: {
+              totalAmount: reconciled.effectiveTotal,
+              paidAmount: reconciled.effectivePaid,
+              status: targetStatus,
+              updatedAt: new Date(),
+            },
+          });
+
+          if (ord.customerId && reconciled.healedDueDelta > 0.01) {
+            const currentBal = Number(ord.customer?.outstandingBalance) || 0;
+            const nextBal = Math.max(0, Math.round((currentBal - reconciled.healedDueDelta) * 100) / 100);
+            await tx.customer.update({
+              where: { id: ord.customerId },
+              data: { outstandingBalance: nextBal },
+            });
           }
         }
       }
@@ -1004,13 +1105,22 @@ export class PaymentService {
     summary.overdueAmount = Math.round(summary.overdueAmount * 100) / 100;
     summary.dueWithin7DaysAmount = Math.round(summary.dueWithin7DaysAmount * 100) / 100;
 
-    // Apply status tab filter
+    // Apply status tab filter and enforce strict Maturity Date Ascending (ASC) order (nulls last, id ASC tie-breaker)
     const statusFilter = (filters?.status || 'ALL').toUpperCase();
-    const cheques = enrichedAll.filter((item) => {
-      if (statusFilter === 'ALL') return true;
-      if (statusFilter === 'OVERDUE') return item.isOverdue;
-      return item.chequeStatus === statusFilter;
-    });
+    const cheques = enrichedAll
+      .filter((item) => {
+        if (statusFilter === 'ALL') return true;
+        if (statusFilter === 'OVERDUE') return item.isOverdue;
+        return item.chequeStatus === statusFilter;
+      })
+      .sort((a, b) => {
+        const tA = a.maturityDate ? new Date(a.maturityDate).getTime() : Infinity;
+        const tB = b.maturityDate ? new Date(b.maturityDate).getTime() : Infinity;
+        const safeA = isNaN(tA) ? Infinity : tA;
+        const safeB = isNaN(tB) ? Infinity : tB;
+        if (safeA !== safeB) return safeA - safeB;
+        return (Number(a.id) || 0) - (Number(b.id) || 0);
+      });
 
     return { summary, cheques };
   }

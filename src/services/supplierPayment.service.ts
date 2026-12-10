@@ -12,10 +12,18 @@ export class SupplierPaymentService {
     paymentMethod: string;
     reference?: string;
     paymentDate?: string;
+    chequeDate?: string;
   }) {
     const payAmount = Math.max(0, Number(data.amount) || 0);
     if (payAmount <= 0) {
       throw new HttpException(400, 'Valid positive payment amount is required');
+    }
+
+    const methodUpper = String(data.paymentMethod || 'CASH').toUpperCase();
+    const rawChequeMaturity = data.chequeDate || (methodUpper === 'CHEQUE' ? data.paymentDate : undefined);
+    const parsedMaturity = rawChequeMaturity ? new Date(rawChequeMaturity) : null;
+    if (methodUpper === 'CHEQUE' && (!parsedMaturity || isNaN(parsedMaturity.getTime()))) {
+      throw new HttpException(400, 'Maturity Date is required for cheque payments.');
     }
 
     return prisma.$transaction(async (tx) => {
@@ -63,6 +71,13 @@ export class SupplierPaymentService {
       });
 
       // Supplier Payment එක Audit Ledger එකට එක් කිරීම
+      const resolvedPaymentDate =
+        methodUpper === 'CHEQUE' && parsedMaturity
+          ? parsedMaturity
+          : data.paymentDate && !isNaN(new Date(data.paymentDate).getTime())
+          ? new Date(data.paymentDate)
+          : new Date();
+
       const paymentRecord = await tx.supplierPayment.create({
         data: {
           rawMaterialShopId: shop.id,
@@ -70,7 +85,7 @@ export class SupplierPaymentService {
           amount: payAmount,
           paymentMethod: data.paymentMethod || 'CASH',
           reference: data.reference || null,
-          paymentDate: data.paymentDate ? new Date(data.paymentDate) : new Date(),
+          paymentDate: resolvedPaymentDate,
         },
       });
 

@@ -5,6 +5,7 @@ import { isValidSriLankanPhone, isValidSriLankanNIC } from '../utils/validators.
 import { PaymentService } from './payment.service.ts';
 import { resolveDateFilter, formatColomboYMD } from './report.service.ts';
 import { parseOrderStructuredNotes } from './order.service.ts';
+import { computeReconciledOrderAmounts } from '../utils/orderLedger.ts';
 
 function resolveTownName(city?: string | null, address?: string | null): string {
   const toTitle = (s: string) =>
@@ -73,12 +74,16 @@ export class CustomerService {
           select: {
             totalAmount: true,
             paidAmount: true,
+            subtotal: true,
+            discount: true,
+            notes: true,
             isReturnBill: true,
             paymentMethod: true,
             payments: {
               select: {
                 method: true,
                 amount: true,
+                chequeStatus: true,
               },
             },
           },
@@ -94,18 +99,18 @@ export class CustomerService {
       let positiveInvoiceDue = 0;
       let totalReturnCreditAppliedToOrders = 0;
       let totalCreditReturnBills = 0;
+      let totalHealedDueDelta = 0;
 
       for (const o of c.orders) {
-        const amt = Number(o.totalAmount) || 0;
-        const paid = Number(o.paidAmount) || 0;
-        const isRet = Boolean(o.isReturnBill || amt < 0);
-        if (isRet) {
+        const reconciled = computeReconciledOrderAmounts(o);
+        if (reconciled.isReturnBill) {
           const method = String(o.paymentMethod || '').toUpperCase();
           if (method !== 'CASH') {
-            totalCreditReturnBills += Math.abs(amt);
+            totalCreditReturnBills += Math.abs(reconciled.effectiveTotal);
           }
         } else {
-          positiveInvoiceDue += Math.max(0, amt - paid);
+          positiveInvoiceDue += reconciled.effectiveDue;
+          totalHealedDueDelta += reconciled.healedDueDelta;
           for (const p of (o.payments || [])) {
             if (String(p.method || '').toUpperCase() === 'RETURN_CREDIT') {
               totalReturnCreditAppliedToOrders += Math.max(0, Number(p.amount) || 0);
@@ -117,8 +122,9 @@ export class CustomerService {
       const unappliedReturnCredit = Math.max(0, Math.round((totalCreditReturnBills - totalReturnCreditAppliedToOrders) * 100) / 100);
       const reconciledDebt = Math.max(0, Math.round((positiveInvoiceDue - unappliedReturnCredit) * 100) / 100);
       const storedBal = Math.round((Number(c.outstandingBalance) || 0) * 100) / 100;
-      // Stored balance accounts for opening due balance; effective debt preserves this ledger without wiping.
-      const effectiveDue = Math.max(storedBal, reconciledDebt);
+      // Subtract any un-synced order due healed by embedded returns or realized cheques, while preserving opening balances.
+      const adjustedStoredBal = Math.max(0, Math.round((storedBal - totalHealedDueDelta) * 100) / 100);
+      const effectiveDue = Math.max(adjustedStoredBal, reconciledDebt);
       const { orders: _orders, ...rest } = c;
 
       return {
@@ -175,12 +181,17 @@ export class CustomerService {
     const allActiveOrders = await prisma.order.findMany({
       where: { customerId: Number(id), status: { not: 'CANCELLED' } },
       select: {
+        id: true,
         totalAmount: true,
         paidAmount: true,
+        subtotal: true,
+        discount: true,
+        notes: true,
+        status: true,
         isReturnBill: true,
         paymentMethod: true,
         payments: {
-          select: { method: true, amount: true },
+          select: { method: true, amount: true, chequeStatus: true },
         },
       },
     });
@@ -188,16 +199,32 @@ export class CustomerService {
     let positiveInvoiceDue = 0;
     let totalReturnCreditAppliedToOrders = 0;
     let totalCreditReturnBills = 0;
+    let totalHealedDueDelta = 0;
+
     for (const o of allActiveOrders) {
-      const amt = Number(o.totalAmount) || 0;
-      const paid = Number(o.paidAmount) || 0;
-      const isRet = Boolean(o.isReturnBill || amt < 0);
-      if (isRet) {
+      const reconciled = computeReconciledOrderAmounts(o);
+      if (reconciled.isReturnBill) {
         if (String(o.paymentMethod || '').toUpperCase() !== 'CASH') {
-          totalCreditReturnBills += Math.abs(amt);
+          totalCreditReturnBills += Math.abs(reconciled.effectiveTotal);
         }
       } else {
-        positiveInvoiceDue += Math.max(0, amt - paid);
+        positiveInvoiceDue += reconciled.effectiveDue;
+        totalHealedDueDelta += reconciled.healedDueDelta;
+
+        // Heal out-of-sync Order rows (e.g. legacy embedded returns or realized cheques with paidAmount = 0)
+        const targetStatus = reconciled.effectiveDue <= 0.01 ? OrderStatus.PAID : o.status;
+        if (reconciled.needsOrderSync || o.status !== targetStatus) {
+          await prisma.order.update({
+            where: { id: o.id },
+            data: {
+              totalAmount: reconciled.effectiveTotal,
+              paidAmount: reconciled.effectivePaid,
+              status: targetStatus,
+              updatedAt: new Date(),
+            },
+          });
+        }
+
         for (const p of (o.payments || [])) {
           if (String(p.method || '').toUpperCase() === 'RETURN_CREDIT') {
             totalReturnCreditAppliedToOrders += Math.max(0, Number(p.amount) || 0);
@@ -208,17 +235,16 @@ export class CustomerService {
     const unappliedReturnCredit = Math.max(0, Math.round((totalCreditReturnBills - totalReturnCreditAppliedToOrders) * 100) / 100);
     const reconciledDebt = Math.max(0, Math.round((positiveInvoiceDue - unappliedReturnCredit) * 100) / 100);
     const storedBal = Math.round((Number(customer.outstandingBalance) || 0) * 100) / 100;
+    const adjustedStoredBal = Math.max(0, Math.round((storedBal - totalHealedDueDelta) * 100) / 100);
+    const effectiveDue = Math.max(adjustedStoredBal, reconciledDebt);
 
-    // Only update stored balance if open active invoices exceed stored balance,
-    // strictly safeguarding opening / legacy ledger balances from being wiped.
-    if (storedBal < reconciledDebt) {
+    // Sync customer.outstandingBalance if open invoices exceed stored balance OR orders were healed
+    if (Math.abs(storedBal - effectiveDue) > 0.01 && (storedBal < reconciledDebt || totalHealedDueDelta > 0.01)) {
       await prisma.customer.update({
         where: { id: Number(id) },
-        data: { outstandingBalance: reconciledDebt },
+        data: { outstandingBalance: effectiveDue },
       });
     }
-
-    const effectiveDue = Math.max(storedBal, reconciledDebt);
 
     return {
       ...customer,
@@ -418,7 +444,20 @@ export class CustomerService {
       include: {
         orders: {
           where: { status: { not: 'CANCELLED' } },
-          select: { totalAmount: true, paidAmount: true },
+          select: {
+            id: true,
+            totalAmount: true,
+            paidAmount: true,
+            subtotal: true,
+            discount: true,
+            notes: true,
+            status: true,
+            isReturnBill: true,
+            paymentMethod: true,
+            payments: {
+              select: { method: true, amount: true, chequeStatus: true },
+            },
+          },
         },
       },
     });
@@ -426,25 +465,58 @@ export class CustomerService {
     const reconciled: Array<{ id: number; name: string; oldBalance: number; newBalance: number }> = [];
 
     for (const c of customers) {
-      const liveDebt = c.orders.reduce(
-        (sum, o) => sum + Math.max(0, (Number(o.totalAmount) || 0) - (Number(o.paidAmount) || 0)),
-        0
-      );
-      const roundedDebt = Math.round(liveDebt * 100) / 100;
-      const storedDebt = Number(c.outstandingBalance) || 0;
+      let positiveInvoiceDue = 0;
+      let totalReturnCreditAppliedToOrders = 0;
+      let totalCreditReturnBills = 0;
+      let totalHealedDueDelta = 0;
 
-      // Only synchronize upwards if invoice debt exceeds stored debt,
-      // strictly safeguarding customer opening / old due balances.
-      if (storedDebt < roundedDebt) {
+      for (const o of c.orders) {
+        const orderReconciled = computeReconciledOrderAmounts(o);
+        if (orderReconciled.isReturnBill) {
+          if (String(o.paymentMethod || '').toUpperCase() !== 'CASH') {
+            totalCreditReturnBills += Math.abs(orderReconciled.effectiveTotal);
+          }
+        } else {
+          positiveInvoiceDue += orderReconciled.effectiveDue;
+          totalHealedDueDelta += orderReconciled.healedDueDelta;
+
+          const targetStatus = orderReconciled.effectiveDue <= 0.01 ? OrderStatus.PAID : o.status;
+          if (orderReconciled.needsOrderSync || o.status !== targetStatus) {
+            await prisma.order.update({
+              where: { id: o.id },
+              data: {
+                totalAmount: orderReconciled.effectiveTotal,
+                paidAmount: orderReconciled.effectivePaid,
+                status: targetStatus,
+                updatedAt: new Date(),
+              },
+            });
+          }
+
+          for (const p of (o.payments || [])) {
+            if (String(p.method || '').toUpperCase() === 'RETURN_CREDIT') {
+              totalReturnCreditAppliedToOrders += Math.max(0, Number(p.amount) || 0);
+            }
+          }
+        }
+      }
+
+      const unappliedReturnCredit = Math.max(0, Math.round((totalCreditReturnBills - totalReturnCreditAppliedToOrders) * 100) / 100);
+      const roundedDebt = Math.max(0, Math.round((positiveInvoiceDue - unappliedReturnCredit) * 100) / 100);
+      const storedDebt = Math.round((Number(c.outstandingBalance) || 0) * 100) / 100;
+      const adjustedStoredDebt = Math.max(0, Math.round((storedDebt - totalHealedDueDelta) * 100) / 100);
+      const targetDebt = Math.max(adjustedStoredDebt, roundedDebt);
+
+      if (Math.abs(storedDebt - targetDebt) > 0.01 && (storedDebt < roundedDebt || totalHealedDueDelta > 0.01)) {
         await prisma.customer.update({
           where: { id: c.id },
-          data: { outstandingBalance: roundedDebt },
+          data: { outstandingBalance: targetDebt },
         });
         reconciled.push({
           id: c.id,
           name: c.name,
           oldBalance: storedDebt,
-          newBalance: roundedDebt,
+          newBalance: targetDebt,
         });
       }
     }

@@ -1,5 +1,7 @@
 import { prisma } from '../lib/prisma.ts';
-import { ChequeStatus } from '@prisma/client';
+import { ChequeStatus, OrderStatus } from '@prisma/client';
+import { HttpException } from '../middleware/error.middleware.ts';
+import { computeReconciledOrderAmounts } from '../utils/orderLedger.ts';
 import {
   extractCleanChequeNumber,
   extractCleanBankName,
@@ -78,12 +80,40 @@ export class CustomerCreditService {
       },
     });
 
-    // Extract all customer invoices (both settled and pending) with accurate due calculation
-    const allBills = orders
-      .map((order) => {
-        const total = Number(order.totalAmount) || 0;
-        const paid = Number(order.paidAmount) || 0;
-        const due = Math.max(0, Math.round((total - paid) * 100) / 100);
+    // Extract all customer invoices (both settled and pending) with accurate reconciled due calculation
+    let totalHealedDueDelta = 0;
+    const allBills = await Promise.all(
+      orders.map(async (order) => {
+        const reconciled = computeReconciledOrderAmounts({
+          totalAmount: order.totalAmount,
+          paidAmount: order.paidAmount,
+          subtotal: order.subtotal,
+          discount: order.discount,
+          isReturnBill: order.isReturnBill,
+          notes: order.notes,
+          payments: order.payments,
+        });
+
+        const total = reconciled.isReturnBill ? Number(order.totalAmount) || 0 : reconciled.effectiveTotal;
+        const paid = reconciled.isReturnBill ? Number(order.paidAmount) || 0 : reconciled.effectivePaid;
+        const due = reconciled.isReturnBill ? 0 : reconciled.effectiveDue;
+        const resolvedStatus =
+          !reconciled.isReturnBill && due <= 0.01 ? OrderStatus.PAID : order.status;
+
+        if (!reconciled.isReturnBill) {
+          totalHealedDueDelta += reconciled.healedDueDelta;
+          if (reconciled.needsOrderSync || order.status !== resolvedStatus) {
+            await prisma.order.update({
+              where: { id: order.id },
+              data: {
+                totalAmount: total,
+                paidAmount: paid,
+                status: resolvedStatus,
+                updatedAt: new Date(),
+              },
+            });
+          }
+        }
 
         return {
           orderId: order.id,
@@ -94,7 +124,7 @@ export class CustomerCreditService {
           totalAmount: total,
           paidAmount: paid,
           dueAmount: due,
-          status: order.status,
+          status: resolvedStatus,
           paymentMethod: order.paymentMethod,
           notes: order.notes,
           itemCount: order.items.reduce((sum, it) => sum + it.quantity, 0),
@@ -120,7 +150,8 @@ export class CustomerCreditService {
             createdAt: p.createdAt,
           })),
         };
-      });
+      })
+    );
 
     const bills = allBills.filter((bill) => bill.dueAmount > 0.01);
 
@@ -128,17 +159,17 @@ export class CustomerCreditService {
     const effectiveTotalDue = Math.round(computedBillsDue * 100) / 100;
 
     const storedBal = Math.round((Number(customer.outstandingBalance) || 0) * 100) / 100;
-    // Atomically synchronize customer.outstandingBalance with verified invoice debts if open bills exceed stored balance,
-    // preserving any legacy / opening customer credit balance.
-    if (storedBal < effectiveTotalDue) {
+    const adjustedStoredBal = Math.max(0, Math.round((storedBal - totalHealedDueDelta) * 100) / 100);
+    const finalTotalDue = Math.max(adjustedStoredBal, effectiveTotalDue);
+
+    // Atomically synchronize customer.outstandingBalance when open bills exceed stored balance OR orders were healed
+    if (Math.abs(storedBal - finalTotalDue) > 0.01 && (storedBal < effectiveTotalDue || totalHealedDueDelta > 0.01)) {
       await prisma.customer.update({
         where: { id: customerId },
-        data: { outstandingBalance: effectiveTotalDue },
+        data: { outstandingBalance: finalTotalDue },
       });
-      customer.outstandingBalance = effectiveTotalDue;
+      customer.outstandingBalance = finalTotalDue;
     }
-
-    const finalTotalDue = Math.max(storedBal, effectiveTotalDue);
 
     // ---------------------------------------------------------------------------------
     // Pending Cheques Ledger Inspection Logic:
@@ -485,12 +516,11 @@ export class CustomerCreditService {
           if (!ref) {
             ref = chqNum ? `Cheque #${chqNum}${bName ? ` (${bName})` : ''}` : 'Cheque';
           }
-          if (p.chequeDate) {
-            const parsedChqDate = new Date(p.chequeDate);
-            if (!isNaN(parsedChqDate.getTime())) {
-              chqDate = parsedChqDate;
-            }
+          const parsedChqDate = p.chequeDate ? new Date(p.chequeDate) : null;
+          if (!parsedChqDate || isNaN(parsedChqDate.getTime())) {
+            throw new HttpException(400, 'Maturity Date is required for cheque payments.');
           }
+          chqDate = parsedChqDate;
           chqStatus = ChequeStatus.PENDING;
         } else if (!ref) {
           ref = p.notes?.trim() || reference?.trim() || notes?.trim() || 'Invoice Due Settlement';

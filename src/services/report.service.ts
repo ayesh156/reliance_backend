@@ -5,6 +5,7 @@ import { HttpException } from '../middleware/error.middleware.ts';
 import { parseOrderStructuredNotes } from './order.service.ts';
 import { PaymentService } from './payment.service.ts';
 import { OrderStatus } from '@prisma/client';
+import { computeReconciledOrderAmounts } from '../utils/orderLedger.ts';
 
 export type ReportPreset = 'daily' | 'weekly' | 'monthly' | 'yearly' | 'next_year' | 'custom';
 export type ReportModule =
@@ -2578,6 +2579,21 @@ export class ReportService {
       }
     }
 
+    // Enforce strict Maturity Date Ascending (ASC) order (earliest/soonest date first, nulls last, id ASC tie-breaker)
+    const sortChequesAsc = (a: any, b: any) => {
+      const tA = a.chequeDate && a.chequeDate !== '-' ? new Date(a.chequeDate).getTime() : Infinity;
+      const tB = b.chequeDate && b.chequeDate !== '-' ? new Date(b.chequeDate).getTime() : Infinity;
+      const safeA = isNaN(tA) ? Infinity : tA;
+      const safeB = isNaN(tB) ? Infinity : tB;
+      if (safeA !== safeB) return safeA - safeB;
+      return (Number(a.id) || 0) - (Number(b.id) || 0);
+    };
+
+    tableItems.sort(sortChequesAsc);
+    realizedCheques.sort(sortChequesAsc);
+    pendingCheques.sort(sortChequesAsc);
+    bouncedCheques.sort(sortChequesAsc);
+
     return {
       module: 'cheques',
       dateFilter,
@@ -2835,6 +2851,9 @@ export class ReportService {
             id: true,
             totalAmount: true,
             paidAmount: true,
+            subtotal: true,
+            discount: true,
+            notes: true,
             isReturnBill: true,
             returnCreditApplied: true,
             paymentMethod: true,
@@ -2843,6 +2862,7 @@ export class ReportService {
               select: {
                 method: true,
                 amount: true,
+                chequeStatus: true,
               },
             },
           },
@@ -2856,18 +2876,26 @@ export class ReportService {
       let positiveInvoiceDue = 0;
       let totalReturnCreditAppliedToOrders = 0;
       let totalCreditReturnBills = 0;
+      let totalHealedDueDelta = 0;
+      let totalBilled = 0;
+      let unpaidInvoicesCount = 0;
 
       for (const o of c.orders) {
-        const amt = Number(o.totalAmount) || 0;
-        const paid = Number(o.paidAmount) || 0;
-        const isRet = Boolean(o.isReturnBill || amt < 0);
-        if (isRet) {
+        const reconciled = computeReconciledOrderAmounts(o);
+        if (reconciled.isReturnBill) {
           const method = String(o.paymentMethod || '').toUpperCase();
           if (method !== 'CASH') {
-            totalCreditReturnBills += Math.abs(amt);
+            totalCreditReturnBills += Math.abs(reconciled.effectiveTotal);
           }
         } else {
-          positiveInvoiceDue += Math.max(0, amt - paid);
+          if (reconciled.effectiveTotal > 0) {
+            totalBilled += reconciled.effectiveTotal;
+          }
+          if (reconciled.effectiveDue > 0.01) {
+            unpaidInvoicesCount += 1;
+          }
+          positiveInvoiceDue += reconciled.effectiveDue;
+          totalHealedDueDelta += reconciled.healedDueDelta;
           for (const p of (o.payments || [])) {
             if (String(p.method || '').toUpperCase() === 'RETURN_CREDIT') {
               totalReturnCreditAppliedToOrders += Math.max(0, Number(p.amount) || 0);
@@ -2880,19 +2908,11 @@ export class ReportService {
       const unappliedReturnCredit = Math.max(0, round2(totalCreditReturnBills - totalReturnCreditAppliedToOrders));
       const reconciledDebt = Math.max(0, round2(positiveInvoiceDue - unappliedReturnCredit));
       const storedBal = round2(Number(c.outstandingBalance) || 0);
-      const liveDueBalance = round2(Math.max(storedBal, reconciledDebt));
+      const adjustedStoredBal = Math.max(0, round2(storedBal - totalHealedDueDelta));
+      const liveDueBalance = round2(Math.max(adjustedStoredBal, reconciledDebt));
 
-      const totalBilled = round2(
-        c.orders.reduce((sum, o) => {
-          const amt = Number(o.totalAmount) || 0;
-          return !o.isReturnBill && amt > 0 ? sum + amt : sum;
-        }, 0)
-      );
-
+      totalBilled = round2(totalBilled);
       const totalInvoices = c.orders.length;
-      const unpaidInvoicesCount = c.orders.filter(
-        (o) => (Number(o.totalAmount) || 0) - (Number(o.paidAmount) || 0) > 0.01
-      ).length;
 
       const fullAddress = formatCustomerFullAddress(c.address, c.city);
       const lastOrderDate = c.orders.length > 0 ? c.orders[0].createdAt : null;

@@ -4,6 +4,7 @@ import { OrderSource, OrderStatus } from '@prisma/client';
 import { InvoicePdfService } from './invoice-pdf.service.ts';
 import { PaymentService } from './payment.service.ts';
 import { broadcastLiveEvent } from '../gateways/sse.gateway.ts';
+import { computeReconciledOrderAmounts } from '../utils/orderLedger.ts';
 
 export interface ReturnedItemRecord {
   variantId: number;
@@ -300,6 +301,9 @@ export class OrderService {
                     parsedDate = d;
                   }
                 }
+                if (sMethod === 'CHEQUE' && !parsedDate) {
+                  throw new HttpException(400, 'Maturity Date is required for cheque payments.');
+                }
 
                 return {
                   amount: Number(s.amount),
@@ -318,6 +322,9 @@ export class OrderService {
                   if (!isNaN(d.getTime())) {
                     parsedDate = d;
                   }
+                }
+                if (!parsedDate) {
+                  throw new HttpException(400, 'Maturity Date is required for cheque payments.');
                 }
                 return {
                   amount: Number(c.amount),
@@ -1152,8 +1159,31 @@ export class OrderService {
         ? order.returnCreditApplied
         : (order.totalAmount < 0 ? Math.abs(order.totalAmount) - (order.refundedCashAmount || 0) : 0);
 
+      // Reconcile effective bill total, paid amount, and due balance (handles embedded returns + realized cheques)
+      const reconciled = computeReconciledOrderAmounts({
+        totalAmount: order.totalAmount,
+        paidAmount: order.paidAmount,
+        subtotal: order.subtotal,
+        discount: order.discount,
+        isReturnBill,
+        notes: order.notes,
+        payments: order.payments,
+      });
+
+      const resolvedTotal = isReturnBill ? order.totalAmount : reconciled.effectiveTotal;
+      const resolvedPaid = isReturnBill ? order.paidAmount : reconciled.effectivePaid;
+      const resolvedDue = isReturnBill ? 0 : reconciled.effectiveDue;
+      const resolvedStatus =
+        !isReturnBill && order.status !== OrderStatus.CANCELLED && resolvedDue <= 0.01
+          ? OrderStatus.PAID
+          : order.status;
+
       return {
         ...order,
+        totalAmount: resolvedTotal,
+        paidAmount: resolvedPaid,
+        dueAmount: resolvedDue,
+        status: resolvedStatus,
         customer: resolvedCustomer,
         userRole: order.user?.role || 'SYSTEM',
         role: order.user?.role || 'SYSTEM',
@@ -1737,22 +1767,39 @@ export class OrderService {
             } else if (s.method === 'BANK_TRANSFER' && s.bankName) {
               ref = `Bank Transfer (${s.bankName})${ref ? `: ${ref}` : ''}`;
             }
+            let parsedChequeDate: Date | undefined = undefined;
+            const rawSplitDate = s.date || (s as any).chequeDate;
+            if (rawSplitDate) {
+              const d = new Date(rawSplitDate);
+              if (!isNaN(d.getTime())) {
+                parsedChequeDate = d;
+              }
+            }
+            if (String(s.method || '').toUpperCase() === 'CHEQUE' && !parsedChequeDate) {
+              throw new HttpException(400, 'Maturity Date is required for cheque payments.');
+            }
             return {
               amount: Number(s.amount),
               method: s.method || 'CASH',
               reference: ref || `${s.method} Payment`,
-              chequeDate: (s.method === 'CHEQUE' && s.date) ? new Date(s.date) : (s.date ? new Date(s.date) : undefined),
+              chequeDate: parsedChequeDate,
             };
           });
       } else if (data.cheques && Array.isArray(data.cheques) && data.cheques.length > 0) {
         paymentCreateEntries = data.cheques
           .filter((c) => Number(c.amount) > 0)
-          .map((c) => ({
-            amount: Number(c.amount),
-            method: 'CHEQUE',
-            reference: `Cheque #${c.chequeNumber || ''}${c.bankName ? ` (${c.bankName})` : ''}`.trim() || 'Cheque Payment',
-            chequeDate: c.chequeDate ? new Date(c.chequeDate) : undefined,
-          }));
+          .map((c) => {
+            const parsedChqDate = c.chequeDate ? new Date(c.chequeDate) : undefined;
+            if (!parsedChqDate || isNaN(parsedChqDate.getTime())) {
+              throw new HttpException(400, 'Maturity Date is required for cheque payments.');
+            }
+            return {
+              amount: Number(c.amount),
+              method: 'CHEQUE',
+              reference: `Cheque #${c.chequeNumber || ''}${c.bankName ? ` (${c.bankName})` : ''}`.trim() || 'Cheque Payment',
+              chequeDate: parsedChqDate,
+            };
+          });
       } else if (newPaid > 0) {
         paymentCreateEntries = [
           {
@@ -2359,13 +2406,19 @@ export class OrderService {
               curPay.chequeDate ? `Mat: ${new Date(curPay.chequeDate).toISOString().slice(0, 10)}` : '',
             ].filter(Boolean).join(' | ') || (notes?.trim() || 'Balance Settlement');
 
+            const payMethodUpper = String(curPay.method || curPay.paymentMethod || 'CASH').toUpperCase();
+            const parsedCurChequeDate = curPay.chequeDate ? new Date(curPay.chequeDate) : undefined;
+            if (payMethodUpper === 'CHEQUE' && (!parsedCurChequeDate || isNaN(parsedCurChequeDate.getTime()))) {
+              throw new HttpException(400, 'Maturity Date is required for cheque payments.');
+            }
+
             await tx.orderPayment.create({
               data: {
                 orderId: order.id,
                 amount: alloc,
                 method: curPay.method || curPay.paymentMethod || 'CASH',
                 reference: refSummary.slice(0, 255),
-                chequeDate: curPay.chequeDate ? new Date(curPay.chequeDate) : undefined,
+                chequeDate: parsedCurChequeDate && !isNaN(parsedCurChequeDate.getTime()) ? parsedCurChequeDate : undefined,
                 customerReceiptId: customerReceipt.id,
                 createdAt: curPay.paymentDate && !isNaN(new Date(curPay.paymentDate).getTime())
                   ? new Date(curPay.paymentDate)
@@ -2821,6 +2874,8 @@ export class OrderService {
         data: {
           totalAmount: newBillTotal,
           paidAmount: newPaidAmount,
+          // Transition to PAID immediately when return credit + existing payments settle the bill
+          status: newCreditDue <= 0.01 ? OrderStatus.PAID : order.status,
           notes: updatedNotesPayload,
           updatedAt: returnTimestamp,
         },
