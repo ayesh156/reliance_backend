@@ -38,6 +38,14 @@ router.get(
   reportController.downloadFinancialAuditPdf
 );
 
+// Product-Wise Shop Quantity Distribution Report Endpoint (Must precede /:module parameter)
+router.get(
+  '/product-shops',
+  verifyToken,
+  requireRole('ADMIN', 'STAFF', 'CASHIER', 'REP'),
+  reportController.getProductShopDistributionReport
+);
+
 router.get(
   '/:module/data',
   verifyToken,

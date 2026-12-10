@@ -6,12 +6,20 @@ import { parseOrderStructuredNotes } from './order.service.ts';
 import { PaymentService } from './payment.service.ts';
 import { OrderStatus } from '@prisma/client';
 import { computeReconciledOrderAmounts } from '../utils/orderLedger.ts';
+import {
+  parseSizeBreakdownJson,
+  formatSizeBreakdownCompact,
+  expandSizeRange,
+  parseSizeStockJson,
+  sortSizeLabels,
+} from '../utils/sizeMatrix.ts';
 
 export type ReportPreset = 'daily' | 'weekly' | 'monthly' | 'yearly' | 'next_year' | 'custom';
 export type ReportModule =
   | 'sales'
   | 'returns'
   | 'inventory'
+  | 'product-shops'
   | 'products'
   | 'materials'
   | 'production'
@@ -535,12 +543,20 @@ export class ReportService {
         }
       }
 
+      const orderSizesSet = new Set<string>();
       const itemsDetail = (order.items || [])
         .map((it: any) => {
           const prodName = it.variant?.product?.name || 'Item';
           const specs = [it.variant?.size, it.variant?.color].filter(Boolean).join('/');
           const specLabel = specs ? ` (${specs})` : '';
-          return `${prodName}${specLabel} x ${it.quantity}`;
+          const bd = parseSizeBreakdownJson(it.sizeBreakdownJson);
+          const bdStr = formatSizeBreakdownCompact(bd, true);
+          if (Object.keys(bd).length > 0) {
+            Object.keys(bd).forEach((s) => orderSizesSet.add(s));
+          } else if (it.variant?.size) {
+            expandSizeRange(it.variant.size, it.variant.sizeStep ?? 2).forEach((s) => orderSizesSet.add(s));
+          }
+          return `${prodName}${specLabel}${bdStr ? ` [${bdStr}]` : ''} x ${it.quantity}`;
         })
         .join('; ');
 
@@ -567,6 +583,7 @@ export class ReportService {
         source: order.source,
         orderType,
         itemsDetail: itemsDetail || `${itemCount} items`,
+        sizesList: sortSizeLabels(Array.from(orderSizesSet)),
         subtotal: Math.round(sub * 100) / 100,
         discount: Math.round(disc * 100) / 100,
         discountType: (order as any).discountType || 'FIXED',
@@ -1030,6 +1047,9 @@ export class ReportService {
         productName: v.product?.name || 'Unnamed Product',
         categoryName: v.product?.category?.name || 'Uncategorized',
         variant: variantName,
+        size: v.size || null,
+        sizeStep: v.sizeStep || 2,
+        sizeStockJson: v.sizeStockJson || null,
         stock,
         costPrice: cost,
         retailPrice: retail,
@@ -1054,6 +1074,475 @@ export class ReportService {
         outOfStockCount,
       },
       tableItems,
+    };
+  }
+
+  /**
+   * 4A. PRODUCT-WISE SHOP QUANTITY DISTRIBUTION REPORT
+   * Aggregates exact outbound sold quantities, returned quantities, net quantities,
+   * size breakdowns, invoice counts, and net sales value per shop/customer for a
+   * selected Date Range and optional Product / Variant / Size filter.
+   */
+  async getProductShopDistributionReport(params: {
+    dateFilter: DateFilterResult;
+    productId?: number;
+    variantId?: number;
+    size?: string;
+    search?: string;
+  }) {
+    const { dateFilter, productId, variantId, size, search } = params;
+    const { startDate, endDate } = dateFilter;
+    const cleanSize = size && size !== 'ALL' ? String(size).trim() : undefined;
+    const cleanSearch = search ? String(search).trim().toLowerCase() : '';
+
+    // 1. Fetch all non-cancelled orders in the period with items, variant, product, and customer
+    const orders = await prisma.order.findMany({
+      where: {
+        createdAt: { gte: startDate, lte: endDate },
+        status: { not: OrderStatus.CANCELLED },
+      },
+      select: {
+        id: true,
+        invoiceNumber: true,
+        createdAt: true,
+        isReturnBill: true,
+        customerId: true,
+        customerName: true,
+        customerPhone: true,
+        shippingAddress: true,
+        city: true,
+        customer: {
+          select: {
+            id: true,
+            name: true,
+            phone: true,
+            city: true,
+            address: true,
+          },
+        },
+        items: {
+          select: {
+            id: true,
+            variantId: true,
+            quantity: true,
+            unitPrice: true,
+            price: true,
+            isReturn: true,
+            sizeBreakdownJson: true,
+            variant: {
+              select: {
+                id: true,
+                productId: true,
+                sku: true,
+                size: true,
+                sizeStep: true,
+                color: true,
+                product: {
+                  select: {
+                    id: true,
+                    name: true,
+                    slug: true,
+                    searchKey: true,
+                    category: { select: { name: true } },
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+      orderBy: { createdAt: 'desc' },
+    });
+
+    // 2. Fetch active products for the searchable Product dropdown & track period volume per product
+    const activeProducts = await prisma.product.findMany({
+      where: { isActive: true },
+      select: {
+        id: true,
+        name: true,
+        slug: true,
+        searchKey: true,
+        category: { select: { name: true } },
+      },
+      orderBy: { name: 'asc' },
+    });
+
+    const productPeriodQtyMap = new Map<number, number>();
+    for (const order of orders) {
+      for (const item of order.items) {
+        const pId = item.variant?.productId;
+        if (!pId) continue;
+        const absQty = Math.abs(Number(item.quantity || 0));
+        const isRet = Boolean(item.isReturn || order.isReturnBill);
+        productPeriodQtyMap.set(pId, (productPeriodQtyMap.get(pId) || 0) + (isRet ? -absQty : absQty));
+      }
+    }
+
+    const productsList = activeProducts.map((p) => ({
+      id: p.id,
+      name: p.name,
+      styleCode: p.searchKey || p.slug || '',
+      category: p.category?.name || 'General',
+      periodQty: productPeriodQtyMap.get(p.id) || 0,
+    }));
+
+    // 3. Aggregate shop-wise distribution rows
+    interface ShopDistAccumulator {
+      key: string;
+      customerId: number | null;
+      shopName: string;
+      phone: string;
+      town: string;
+      address: string;
+      productId: number;
+      productName: string;
+      styleCode: string;
+      sku: string;
+      variantLabels: Set<string>;
+      invoiceIds: Set<number>;
+      invoiceNumbers: string[];
+      invoiceNumbersSet: Set<string>;
+      soldQty: number;
+      returnedQty: number;
+      soldAmount: number;
+      returnedAmount: number;
+      sizeBreakdownMap: Record<string, number>;
+      lastPurchaseDate: Date;
+    }
+
+    const grouped = new Map<string, ShopDistAccumulator>();
+    const globalInvoiceIds = new Set<number>();
+
+    for (const order of orders) {
+      const custId = order.customerId ?? null;
+      const shopName = String(order.customer?.name || order.customerName || 'Walk-in Customer').trim();
+      const phone = String(order.customer?.phone || order.customerPhone || '-').trim() || '-';
+      const town =
+        String(
+          order.customer?.city?.trim() ||
+            order.city?.trim() ||
+            order.customer?.address?.trim() ||
+            order.shippingAddress?.trim() ||
+            '-'
+        ) || '-';
+      const address = formatCustomerFullAddress(
+        order.customer?.address || order.shippingAddress,
+        order.customer?.city || order.city
+      );
+      const invRef = String(order.invoiceNumber || `INV${order.id}`);
+
+      for (const item of order.items) {
+        const v = item.variant;
+        const p = v?.product;
+        if (!v || !p) continue;
+
+        if (productId && p.id !== productId) continue;
+        if (variantId && v.id !== variantId) continue;
+
+        const rawQty = Math.abs(Number(item.quantity || 0));
+        if (rawQty <= 0) continue;
+
+        const rawLineAmount = Math.abs(
+          Number(item.price ?? Number(item.unitPrice || 0) * rawQty)
+        );
+        const itemBd = parseSizeBreakdownJson(item.sizeBreakdownJson);
+        const hasBd = Object.keys(itemBd).length > 0;
+
+        let effectiveQty = rawQty;
+        let effectiveAmount = rawLineAmount;
+        let effectiveBd: Record<string, number> = itemBd;
+
+        // Apply optional size filter accurately against sizeBreakdownJson or expanded variant.size
+        if (cleanSize) {
+          if (hasBd) {
+            const matchedSizeQty = Number(itemBd[cleanSize] || 0);
+            if (matchedSizeQty <= 0) continue;
+            effectiveQty = matchedSizeQty;
+            effectiveAmount = rawLineAmount * (matchedSizeQty / Math.max(1, rawQty));
+            effectiveBd = { [cleanSize]: matchedSizeQty };
+          } else {
+            const expanded = expandSizeRange(v.size, v.sizeStep || 2);
+            if (!expanded.includes(cleanSize)) continue;
+          }
+        }
+
+        const isRet = Boolean(item.isReturn || order.isReturnBill);
+        const shopKey = custId ? `C:${custId}` : `W:${shopName.toLowerCase()}`;
+        const groupKey = `${p.id}::${shopKey}`;
+        const vLabel = [v.size, v.color].filter(Boolean).join(' • ') || 'Standard';
+
+        let acc = grouped.get(groupKey);
+        if (!acc) {
+          acc = {
+            key: groupKey,
+            customerId: custId,
+            shopName,
+            phone,
+            town,
+            address,
+            productId: p.id,
+            productName: p.name,
+            styleCode: p.searchKey || p.slug || '',
+            sku: v.sku || `SKU-${v.id}`,
+            variantLabels: new Set<string>([vLabel]),
+            invoiceIds: new Set<number>(),
+            invoiceNumbers: [],
+            invoiceNumbersSet: new Set<string>(),
+            soldQty: 0,
+            returnedQty: 0,
+            soldAmount: 0,
+            returnedAmount: 0,
+            sizeBreakdownMap: {},
+            lastPurchaseDate: order.createdAt,
+          };
+          grouped.set(groupKey, acc);
+        } else {
+          acc.variantLabels.add(vLabel);
+          if (order.createdAt > acc.lastPurchaseDate) {
+            acc.lastPurchaseDate = order.createdAt;
+          }
+        }
+
+        acc.invoiceIds.add(order.id);
+        if (!acc.invoiceNumbersSet.has(invRef)) {
+          acc.invoiceNumbersSet.add(invRef);
+          acc.invoiceNumbers.push(invRef);
+        }
+
+        if (isRet) {
+          acc.returnedQty += effectiveQty;
+          acc.returnedAmount += effectiveAmount;
+          for (const [sz, q] of Object.entries(effectiveBd)) {
+            acc.sizeBreakdownMap[sz] = (acc.sizeBreakdownMap[sz] || 0) - Number(q || 0);
+          }
+        } else {
+          acc.soldQty += effectiveQty;
+          acc.soldAmount += effectiveAmount;
+          for (const [sz, q] of Object.entries(effectiveBd)) {
+            acc.sizeBreakdownMap[sz] = (acc.sizeBreakdownMap[sz] || 0) + Number(q || 0);
+          }
+        }
+      }
+    }
+
+    // 4. Format, filter by search, and sort rows by netQty DESC, tie-break totalValue DESC
+    let rows = Array.from(grouped.values()).map((acc) => {
+      const netQty = acc.soldQty - acc.returnedQty;
+      const totalValue = round2(acc.soldAmount - acc.returnedAmount);
+
+      // Clean non-zero size breakdown entries sorted naturally
+      const cleanedBd: Record<string, number> = {};
+      const sortedSizes = sortSizeLabels(Object.keys(acc.sizeBreakdownMap));
+      for (const sz of sortedSizes) {
+        const val = acc.sizeBreakdownMap[sz];
+        if (val !== 0) {
+          cleanedBd[sz] = val;
+        }
+      }
+      const sizeBreakdown = Object.keys(cleanedBd).length > 0
+        ? Object.entries(cleanedBd).map(([sz, q]) => `${sz}:${q}`).join(', ')
+        : '';
+
+      return {
+        customerId: acc.customerId,
+        shopName: acc.shopName,
+        phone: acc.phone,
+        town: acc.town,
+        address: acc.address,
+        productId: acc.productId,
+        productName: acc.productName,
+        styleCode: acc.styleCode,
+        sku: acc.sku,
+        variantLabel: Array.from(acc.variantLabels).slice(0, 3).join(', '),
+        invoiceCount: acc.invoiceIds.size,
+        invoiceIds: Array.from(acc.invoiceIds),
+        invoiceNumbers: acc.invoiceNumbers,
+        soldQty: acc.soldQty,
+        returnedQty: acc.returnedQty,
+        netQty,
+        sizeBreakdownMap: cleanedBd,
+        sizeBreakdown,
+        totalValue,
+        lastPurchaseDate: formatColomboYMD(acc.lastPurchaseDate),
+      };
+    });
+
+    if (cleanSearch) {
+      rows = rows.filter((r) => {
+        const hay = [
+          r.shopName,
+          r.phone,
+          r.town,
+          r.productName,
+          r.styleCode,
+          r.sku,
+          ...r.invoiceNumbers,
+        ]
+          .join(' ')
+          .toLowerCase();
+        return hay.includes(cleanSearch);
+      });
+    }
+
+    rows.sort((a, b) => {
+      if (b.netQty !== a.netQty) return b.netQty - a.netQty;
+      return b.totalValue - a.totalValue;
+    });
+
+    // 5. Build Product-First Grouped Distribution Ledger (`productGroups`)
+    const productCategoryMap = new Map<number, string>();
+    for (const p of activeProducts) {
+      productCategoryMap.set(p.id, p.category?.name || 'General');
+    }
+
+    const groupMap = new Map<
+      number,
+      {
+        productId: number;
+        productName: string;
+        styleCode: string;
+        category: string;
+        invoiceIds: Set<number>;
+        totalSoldQty: number;
+        totalReturnedQty: number;
+        totalNetQty: number;
+        totalNetValue: number;
+        shops: Array<{
+          customerId: number | null;
+          shopName: string;
+          phone: string;
+          town: string;
+          invoiceCount: number;
+          invoiceIds: number[];
+          invoiceNumbers: string[];
+          sizeBreakdown: Record<string, number>;
+          sizeBreakdownText: string;
+          soldQty: number;
+          returnedQty: number;
+          netQty: number;
+          sharePercent: number;
+          netValue: number;
+          lastPurchaseDate: string;
+        }>;
+      }
+    >();
+
+    for (const r of rows) {
+      let pg = groupMap.get(r.productId);
+      if (!pg) {
+        pg = {
+          productId: r.productId,
+          productName: r.productName,
+          styleCode: r.styleCode,
+          category: productCategoryMap.get(r.productId) || 'General',
+          invoiceIds: new Set<number>(),
+          totalSoldQty: 0,
+          totalReturnedQty: 0,
+          totalNetQty: 0,
+          totalNetValue: 0,
+          shops: [],
+        };
+        groupMap.set(r.productId, pg);
+      }
+
+      for (const invId of r.invoiceIds) {
+        pg.invoiceIds.add(invId);
+      }
+      pg.totalSoldQty += r.soldQty;
+      pg.totalReturnedQty += r.returnedQty;
+      pg.totalNetQty += r.netQty;
+      pg.totalNetValue += r.totalValue;
+
+      pg.shops.push({
+        customerId: r.customerId,
+        shopName: r.shopName,
+        phone: r.phone,
+        town: r.town,
+        invoiceCount: r.invoiceCount,
+        invoiceIds: r.invoiceIds,
+        invoiceNumbers: r.invoiceNumbers,
+        sizeBreakdown: r.sizeBreakdownMap,
+        sizeBreakdownText: r.sizeBreakdown,
+        soldQty: r.soldQty,
+        returnedQty: r.returnedQty,
+        netQty: r.netQty,
+        sharePercent: 0,
+        netValue: r.totalValue,
+        lastPurchaseDate: r.lastPurchaseDate,
+      });
+    }
+
+    const productGroups = Array.from(groupMap.values())
+      .map((pg) => {
+        const denom = pg.totalNetQty > 0 ? pg.totalNetQty : 0;
+        const shopsSorted = [...pg.shops]
+          .map((s) => ({
+            ...s,
+            sharePercent: denom > 0 ? Math.round((Math.max(0, s.netQty) / denom) * 1000) / 10 : 0,
+          }))
+          .sort((a, b) => {
+            if (b.netQty !== a.netQty) return b.netQty - a.netQty;
+            return b.netValue - a.netValue;
+          });
+
+        return {
+          productId: pg.productId,
+          productName: pg.productName,
+          styleCode: pg.styleCode,
+          category: pg.category,
+          totalShops: shopsSorted.length,
+          totalInvoices: pg.invoiceIds.size,
+          totalSoldQty: pg.totalSoldQty,
+          totalReturnedQty: pg.totalReturnedQty,
+          totalNetQty: pg.totalNetQty,
+          totalNetValue: round2(pg.totalNetValue),
+          shops: shopsSorted,
+        };
+      })
+      .sort((a, b) => {
+        if (b.totalNetQty !== a.totalNetQty) return b.totalNetQty - a.totalNetQty;
+        return b.totalNetValue - a.totalNetValue;
+      });
+
+    // 6. Compute executive KPI summary across filtered rows
+    const uniqueShopKeys = new Set<string>();
+    let totalSoldQty = 0;
+    let totalReturnedQty = 0;
+    let totalNetQty = 0;
+    let totalRevenue = 0;
+
+    for (const r of rows) {
+      uniqueShopKeys.add(r.customerId ? `C:${r.customerId}` : `W:${r.shopName.toLowerCase()}`);
+      for (const invId of r.invoiceIds) {
+        globalInvoiceIds.add(invId);
+      }
+      totalSoldQty += r.soldQty;
+      totalReturnedQty += r.returnedQty;
+      totalNetQty += r.netQty;
+      totalRevenue += r.totalValue;
+    }
+
+    const selectedProduct = productId
+      ? productsList.find((p) => p.id === productId)
+      : undefined;
+
+    return {
+      module: 'product-shops',
+      dateFilter,
+      summary: {
+        totalProducts: productGroups.length,
+        totalShops: uniqueShopKeys.size,
+        totalInvoices: globalInvoiceIds.size,
+        totalSoldQty,
+        totalReturnedQty,
+        totalNetQty,
+        totalRevenue: round2(totalRevenue),
+        selectedProductName: selectedProduct ? selectedProduct.name : 'All Products',
+      },
+      productsList,
+      productGroups,
+      tableItems: rows,
+      rows,
     };
   }
 
@@ -1094,6 +1583,10 @@ export class ReportService {
       productName: string;
       categoryName: string;
       variantName: string;
+      size: string | null;
+      sizeStep: number;
+      sizeStockJson: string | null;
+      soldSizeBreakdown: Record<string, number>;
       soldQty: number;
       totalRevenue: number;
       currentStock: number;
@@ -1122,9 +1615,13 @@ export class ReportService {
       categoryRevenueMap[catName].qty += qty;
 
       const existing = aggregatedMap.get(variantId);
+      const itemBd = parseSizeBreakdownJson((item as any).sizeBreakdownJson);
       if (existing) {
         existing.soldQty += qty;
         existing.totalRevenue += rev;
+        Object.entries(itemBd).forEach(([sz, q]) => {
+          existing.soldSizeBreakdown[sz] = (existing.soldSizeBreakdown[sz] || 0) + q;
+        });
       } else {
         const vDesc = [v.size, v.color].filter(Boolean).join(' / ') || 'Standard';
         aggregatedMap.set(variantId, {
@@ -1133,6 +1630,10 @@ export class ReportService {
           productName: v.product?.name || 'Garment Product',
           categoryName: catName,
           variantName: vDesc,
+          size: v.size || null,
+          sizeStep: v.sizeStep || 2,
+          sizeStockJson: v.sizeStockJson || null,
+          soldSizeBreakdown: { ...itemBd },
           soldQty: qty,
           totalRevenue: rev,
           currentStock: v.stock || 0,
@@ -3205,6 +3706,8 @@ export class ReportService {
         return this.getReturnsReport(filter);
       case 'inventory':
         return this.getInventoryReport(filter);
+      case 'product-shops':
+        return this.getProductShopDistributionReport({ dateFilter: filter });
       case 'products':
         return this.getProductsReport(filter);
       case 'materials':

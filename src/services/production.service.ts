@@ -2,6 +2,122 @@ import { prisma } from '../lib/prisma.ts';
 import { HttpException } from '../middleware/error.middleware.ts';
 import { MaterialMovementType } from '@prisma/client';
 import { round2, formatQty2 } from '../utils/validators.ts';
+import {
+  parseSizeStockJson,
+  serializeSizeStockJson,
+  parseSizeBreakdownJson,
+  sumSizeStocks,
+  applySizeStockRestoration,
+  sortSizeLabels,
+  type SizeBreakdownMap,
+} from '../utils/sizeMatrix.ts';
+
+/**
+ * Atomically increments ProductVariant stock (and per-size `sizeStockJson` when configured
+ * or when a per-size breakdown is supplied) inside a Prisma transaction.
+ */
+async function incrementVariantStockFromProductionTx(
+  tx: any,
+  variantId: number,
+  qty: number,
+  sizeBreakdownRaw?: SizeBreakdownMap | string | null
+) {
+  const variant = await tx.productVariant.findUnique({
+    where: { id: variantId },
+    select: { id: true, stock: true, sizeStockJson: true },
+  });
+  if (!variant) return;
+
+  const sizeEntries = parseSizeStockJson(variant.sizeStockJson);
+  const breakdownMap = parseSizeBreakdownJson(sizeBreakdownRaw);
+  const hasBreakdown = Object.keys(breakdownMap).length > 0;
+
+  if (sizeEntries.length > 0) {
+    const updated = applySizeStockRestoration(sizeEntries, qty, hasBreakdown ? breakdownMap : null);
+    await tx.productVariant.update({
+      where: { id: variantId },
+      data: {
+        stock: sumSizeStocks(updated),
+        sizeStockJson: serializeSizeStockJson(updated),
+      },
+    });
+    return;
+  }
+
+  if (hasBreakdown && variant.stock === 0) {
+    const initialEntries = sortSizeLabels(Object.keys(breakdownMap)).map((sz) => ({
+      size: sz,
+      stock: breakdownMap[sz] || 0,
+      wholesalePrice: null,
+      retailPrice: null,
+      costPrice: null,
+    }));
+    await tx.productVariant.update({
+      where: { id: variantId },
+      data: {
+        stock: sumSizeStocks(initialEntries),
+        sizeStockJson: serializeSizeStockJson(initialEntries),
+      },
+    });
+    return;
+  }
+
+  await tx.productVariant.update({
+    where: { id: variantId },
+    data: { stock: { increment: qty } },
+  });
+}
+
+/**
+ * Atomically decrements ProductVariant stock (and per-size `sizeStockJson` when configured)
+ * during production cancellation/rollback, clamping per-size stock at 0.
+ */
+async function decrementVariantStockFromProductionTx(
+  tx: any,
+  variantId: number,
+  qty: number,
+  sizeBreakdownRaw?: SizeBreakdownMap | string | null
+) {
+  const variant = await tx.productVariant.findUnique({
+    where: { id: variantId },
+    select: { id: true, stock: true, sizeStockJson: true },
+  });
+  if (!variant) return;
+
+  const sizeEntries = parseSizeStockJson(variant.sizeStockJson);
+  if (sizeEntries.length > 0) {
+    const breakdownMap = parseSizeBreakdownJson(sizeBreakdownRaw);
+    const next = sizeEntries.map((e) => ({ ...e }));
+    const keys = Object.keys(breakdownMap).filter((k) => (breakdownMap[k] || 0) > 0);
+    if (keys.length > 0) {
+      for (const sz of keys) {
+        const entry = next.find((e) => e.size === sz);
+        if (entry) entry.stock = Math.max(0, entry.stock - (breakdownMap[sz] || 0));
+      }
+    } else {
+      let rem = Math.max(0, qty);
+      for (const entry of next) {
+        if (rem <= 0) break;
+        const take = Math.min(entry.stock, rem);
+        entry.stock -= take;
+        rem -= take;
+      }
+    }
+    await tx.productVariant.update({
+      where: { id: variantId },
+      data: {
+        stock: sumSizeStocks(next),
+        sizeStockJson: serializeSizeStockJson(next),
+      },
+    });
+    return;
+  }
+
+  await tx.productVariant.update({
+    where: { id: variantId },
+    data: { stock: Math.max(0, variant.stock - qty) },
+  });
+}
 
 export interface TargetProductMapping {
   productId: number;
@@ -18,6 +134,7 @@ export interface TargetProductMapping {
   sentToWashQty?: number;
   washedQty?: number;
   isSynced?: boolean;
+  sizeBreakdown?: SizeBreakdownMap | null;
 }
 
 export function serializeTargetProducts(data: any): string | null {
@@ -397,6 +514,7 @@ export class ProductionService {
           ? Math.max(0, Number(tp.plannedQty))
           : 0;
         if (prodId > 0) {
+          const parsedBd = parseSizeBreakdownJson(tp.sizeBreakdown);
           rawTargetProducts.push({
             productId: prodId,
             variantId: tp.variantId ? Number(tp.variantId) : null,
@@ -404,6 +522,7 @@ export class ProductionService {
             sku: tp.sku,
             barcode: tp.barcode,
             plannedQty: pQty,
+            ...(Object.keys(parsedBd).length > 0 ? { sizeBreakdown: parsedBd } : {}),
           });
         }
       });
@@ -1177,6 +1296,7 @@ export class ProductionService {
           ? Math.max(0, Number(tp.plannedQty))
           : 0;
         if (prodId > 0) {
+          const parsedBd = parseSizeBreakdownJson(tp.sizeBreakdown);
           rawTargetProducts.push({
             productId: prodId,
             variantId: tp.variantId ? Number(tp.variantId) : null,
@@ -1184,6 +1304,7 @@ export class ProductionService {
             sku: tp.sku,
             barcode: tp.barcode,
             plannedQty: pQty,
+            ...(Object.keys(parsedBd).length > 0 ? { sizeBreakdown: parsedBd } : {}),
           });
         }
       });
@@ -3187,25 +3308,17 @@ export class ProductionService {
         throw new HttpException(400, 'No finished garments available to sync to stock for this batch');
       }
 
-      // 1. Increment variant stock accurately
+      // 1. Increment variant stock accurately (including per-size sizeStockJson when present)
+      const parsedTpList = parseTargetProducts(order.targetProducts);
+      const firstTpBreakdown = parsedTpList.find((tp: any) => tp?.sizeBreakdown)?.sizeBreakdown || null;
       if (order.variantId) {
-        await tx.productVariant.update({
-          where: { id: order.variantId },
-          data: {
-            stock: { increment: unsyncedQty },
-          },
-        });
+        await incrementVariantStockFromProductionTx(tx, order.variantId, unsyncedQty, firstTpBreakdown);
       } else {
         const firstVariant = await tx.productVariant.findFirst({
           where: { productId: order.productId },
         });
         if (firstVariant) {
-          await tx.productVariant.update({
-            where: { id: firstVariant.id },
-            data: {
-              stock: { increment: unsyncedQty },
-            },
-          });
+          await incrementVariantStockFromProductionTx(tx, firstVariant.id, unsyncedQty, firstTpBreakdown);
         }
       }
 
@@ -4276,12 +4389,12 @@ export class ProductionService {
         }
 
         if (targetVariantId) {
-          await tx.productVariant.update({
-            where: { id: targetVariantId },
-            data: {
-              stock: { increment: item.washedQty },
-            },
-          });
+          const matchedTp = currentTargetProducts.find(
+            (tp) => Number(tp.productId) === item.productId &&
+              (!item.variantId || !tp.variantId || Number(tp.variantId) === item.variantId)
+          );
+          const itemBreakdown = (item as any).sizeBreakdown || matchedTp?.sizeBreakdown || null;
+          await incrementVariantStockFromProductionTx(tx, targetVariantId, item.washedQty, itemBreakdown);
         }
 
         // 2. Update targetProducts mapping washedQty
@@ -4293,6 +4406,9 @@ export class ProductionService {
         if (existingIndex >= 0) {
           currentTargetProducts[existingIndex].washedQty =
             (Number(currentTargetProducts[existingIndex].washedQty) || 0) + item.washedQty;
+          if ((item as any).sizeBreakdown && Object.keys((item as any).sizeBreakdown).length > 0) {
+            currentTargetProducts[existingIndex].sizeBreakdown = (item as any).sizeBreakdown;
+          }
         } else {
           currentTargetProducts.push({
             productId: item.productId,
@@ -4300,6 +4416,7 @@ export class ProductionService {
             plannedQty: item.washedQty,
             sentToWashQty: item.washedQty,
             washedQty: item.washedQty,
+            ...((item as any).sizeBreakdown ? { sizeBreakdown: (item as any).sizeBreakdown } : {}),
           });
         }
       }
@@ -4798,13 +4915,7 @@ export class ProductionService {
               totalReverted += wQty;
               const vId = tp.variantId || order.variantId;
               if (vId) {
-                const variant = await tx.productVariant.findUnique({ where: { id: Number(vId) } });
-                if (variant) {
-                  await tx.productVariant.update({
-                    where: { id: variant.id },
-                    data: { stock: Math.max(0, variant.stock - wQty) },
-                  });
-                }
+                await decrementVariantStockFromProductionTx(tx, Number(vId), wQty, tp.sizeBreakdown);
               }
             }
           }
@@ -4917,13 +5028,7 @@ export class ProductionService {
             totalReverted += wQty;
             const vId = tp.variantId || order.variantId;
             if (vId) {
-              const variant = await tx.productVariant.findUnique({ where: { id: Number(vId) } });
-              if (variant) {
-                await tx.productVariant.update({
-                  where: { id: variant.id },
-                  data: { stock: Math.max(0, variant.stock - wQty) },
-                });
-              }
+              await decrementVariantStockFromProductionTx(tx, Number(vId), wQty, tp.sizeBreakdown);
             }
           }
         }

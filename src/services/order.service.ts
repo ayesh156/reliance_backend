@@ -6,6 +6,16 @@ import { PaymentService } from './payment.service.ts';
 import { broadcastLiveEvent } from '../gateways/sse.gateway.ts';
 import { computeReconciledOrderAmounts } from '../utils/orderLedger.ts';
 import notificationService from './notification.service.ts';
+import {
+  parseSizeStockJson,
+  serializeSizeStockJson,
+  parseSizeBreakdownJson,
+  serializeSizeBreakdownJson,
+  sumSizeStocks,
+  applySizeStockDeduction,
+  applySizeStockRestoration,
+  type SizeBreakdownMap,
+} from '../utils/sizeMatrix.ts';
 
 export interface ReturnedItemRecord {
   variantId: number;
@@ -101,6 +111,139 @@ export function parseOrderStructuredNotes(notes: any) {
   };
 }
 
+/**
+ * Atomically deducts stock from a ProductVariant inside a Prisma transaction.
+ * When `sizeStockJson` is configured, validates and deducts per-size stock and
+ * keeps `ProductVariant.stock` strictly equal to `sum(sizeEntries.stock)`.
+ */
+async function deductVariantStockTx(
+  tx: any,
+  variant: { id: number; stock: number; size?: string | null; color?: string | null; sizeStockJson?: string | null; product?: { name: string } },
+  qty: number,
+  sizeBreakdownRaw?: string | SizeBreakdownMap | null
+) {
+  const sizeEntries = parseSizeStockJson(variant.sizeStockJson);
+  if (sizeEntries.length > 0) {
+    const breakdownMap = parseSizeBreakdownJson(sizeBreakdownRaw);
+    let updatedEntries;
+    try {
+      updatedEntries = applySizeStockDeduction(sizeEntries, qty, breakdownMap);
+    } catch (err: any) {
+      throw new HttpException(400, err?.message || `Insufficient size stock for "${variant.product?.name || 'Product'}"`);
+    }
+    const newTotal = sumSizeStocks(updatedEntries);
+    await tx.productVariant.update({
+      where: { id: variant.id },
+      data: {
+        stock: newTotal,
+        sizeStockJson: serializeSizeStockJson(updatedEntries),
+      },
+    });
+    return;
+  }
+
+  if (variant.stock < qty) {
+    throw new HttpException(
+      400,
+      `Insufficient stock for "${variant.product?.name || 'Product'}" (${variant.size || 'N/A'}/${variant.color || 'N/A'}). Available: ${variant.stock}`
+    );
+  }
+
+  await tx.productVariant.update({
+    where: { id: variant.id },
+    data: { stock: { decrement: qty } },
+  });
+}
+
+/**
+ * Atomically restores stock back to a ProductVariant inside a Prisma transaction.
+ * Syncs `sizeStockJson` and `ProductVariant.stock` when size-wise stock is configured.
+ */
+async function restoreVariantStockTx(
+  tx: any,
+  variantId: number,
+  qty: number,
+  sizeBreakdownRaw?: string | SizeBreakdownMap | null
+) {
+  const variant = await tx.productVariant.findUnique({
+    where: { id: variantId },
+    select: { id: true, stock: true, sizeStockJson: true },
+  });
+  if (!variant) return;
+
+  const sizeEntries = parseSizeStockJson(variant.sizeStockJson);
+  if (sizeEntries.length > 0) {
+    const breakdownMap = parseSizeBreakdownJson(sizeBreakdownRaw);
+    const updatedEntries = applySizeStockRestoration(sizeEntries, qty, breakdownMap);
+    await tx.productVariant.update({
+      where: { id: variantId },
+      data: {
+        stock: sumSizeStocks(updatedEntries),
+        sizeStockJson: serializeSizeStockJson(updatedEntries),
+      },
+    });
+    return;
+  }
+
+  await tx.productVariant.update({
+    where: { id: variantId },
+    data: { stock: { increment: qty } },
+  });
+}
+
+/**
+ * Safely decrements previously restocked return quantities during invoice edit/delete rollback.
+ * Clamps per-size stock at 0 to avoid blocking rollbacks if returned units were subsequently sold.
+ */
+async function decrementRestockedVariantStockTx(
+  tx: any,
+  variantId: number,
+  qty: number,
+  sizeBreakdownRaw?: string | SizeBreakdownMap | null
+) {
+  const variant = await tx.productVariant.findUnique({
+    where: { id: variantId },
+    select: { id: true, stock: true, sizeStockJson: true },
+  });
+  if (!variant) return;
+
+  const sizeEntries = parseSizeStockJson(variant.sizeStockJson);
+  if (sizeEntries.length > 0) {
+    const breakdownMap = parseSizeBreakdownJson(sizeBreakdownRaw);
+    const next = sizeEntries.map((e) => ({ ...e }));
+    const keys = Object.keys(breakdownMap).filter((k) => (breakdownMap[k] || 0) > 0);
+    if (keys.length > 0) {
+      for (const size of keys) {
+        const entry = next.find((e) => e.size === size);
+        if (entry) {
+          entry.stock = Math.max(0, entry.stock - (breakdownMap[size] || 0));
+        }
+      }
+    } else {
+      let rem = Math.max(0, qty);
+      for (const entry of next) {
+        if (rem <= 0) break;
+        const take = Math.min(entry.stock, rem);
+        entry.stock -= take;
+        rem -= take;
+      }
+    }
+    await tx.productVariant.update({
+      where: { id: variantId },
+      data: {
+        stock: sumSizeStocks(next),
+        sizeStockJson: serializeSizeStockJson(next),
+      },
+    });
+    return;
+  }
+
+  await tx.productVariant.update({
+    where: { id: variantId },
+    data: { stock: { decrement: qty } },
+  });
+}
+
 export class OrderService {
   /**
    * Create POS Order with transactional atomic stock deduction
@@ -118,6 +261,8 @@ export class OrderService {
       discount?: number;
       price: number;
       isReturn?: boolean;
+      sizeBreakdown?: SizeBreakdownMap | null;
+      sizeBreakdownJson?: string | null;
     }[];
     subtotal: number;
     discount?: number;
@@ -179,19 +324,9 @@ export class OrderService {
             // ⭐ Return item: Staged into dedicated Return Inventory (ReturnInventoryItem)
             // Do NOT immediately increment main sellable stock.
           } else {
-            // Normal sale item: Check availability and decrement inventory
-            if (variant.stock < qty) {
-              throw new HttpException(
-                400,
-                `Insufficient stock for "${variant.product.name}" (${variant.size || 'N/A'}/${variant.color || 'N/A'}). Available: ${variant.stock}`
-              );
-            }
-
-            // Deduct inventory stock atomically
-            await tx.productVariant.update({
-              where: { id: rawVariantId },
-              data: { stock: { decrement: qty } },
-            });
+            // Normal sale item: Check per-size / total availability and decrement inventory atomically
+            const itemBreakdown = (item as any).sizeBreakdownJson ?? (item as any).sizeBreakdown ?? null;
+            await deductVariantStockTx(tx, variant, qty, itemBreakdown);
           }
         }
 
@@ -511,6 +646,9 @@ export class OrderService {
                   isReturn: isRet,
                   returnReason: (i as any).returnReason || 'UNSOLD',
                   restockedToMain: false,
+                  sizeBreakdownJson: serializeSizeBreakdownJson(
+                    parseSizeBreakdownJson((i as any).sizeBreakdownJson ?? (i as any).sizeBreakdown)
+                  ),
                 };
               }),
             },
@@ -544,6 +682,7 @@ export class OrderService {
                 restockedQty: 0,
                 reason: createdItem.returnReason || 'UNSOLD',
                 status: 'IN_RETURN_STOCK',
+                sizeBreakdownJson: createdItem.sizeBreakdownJson || null,
               },
             });
           }
@@ -834,6 +973,8 @@ export class OrderService {
         retailPrice: true,
         wholesalePrice: true,
         stock: true,
+        sizeStockJson: true,
+        sizeStep: true,
         product: {
           select: {
             id: true,
@@ -879,6 +1020,8 @@ export class OrderService {
         retailPrice: v.retailPrice,
         wholesalePrice: v.wholesalePrice,
         stock: v.stock,
+        sizeStockJson: v.sizeStockJson,
+        sizeStep: v.sizeStep,
         imageUrl: resolvedImg,
         images: resolvedImg ? [{ imageUrl: resolvedImg }] : [],
         product: {
@@ -1528,19 +1671,13 @@ export class OrderService {
       for (const oldItem of existing.items) {
         if (oldItem.isReturn) {
           if (oldItem.restockedToMain) {
-            await tx.productVariant.update({
-              where: { id: oldItem.variantId },
-              data: { stock: { decrement: oldItem.quantity } },
-            });
+            await decrementRestockedVariantStockTx(tx, oldItem.variantId, oldItem.quantity, oldItem.sizeBreakdownJson);
           }
           await tx.returnInventoryItem.deleteMany({
             where: { orderItemId: oldItem.id },
           });
         } else {
-          await tx.productVariant.update({
-            where: { id: oldItem.variantId },
-            data: { stock: { increment: oldItem.quantity } },
-          });
+          await restoreVariantStockTx(tx, oldItem.variantId, oldItem.quantity, oldItem.sizeBreakdownJson);
         }
       }
 
@@ -1561,17 +1698,8 @@ export class OrderService {
         if (isRet) {
           // Staged into Return Inventory; do not directly increment variant stock
         } else {
-          if (variant.stock < absQty) {
-            throw new HttpException(
-              400,
-              `Insufficient stock for "${variant.product.name}" (${variant.size}/${variant.color}). Available: ${variant.stock}`
-            );
-          }
-
-          await tx.productVariant.update({
-            where: { id: newItem.variantId },
-            data: { stock: { decrement: absQty } },
-          });
+          const itemBreakdown = (newItem as any).sizeBreakdownJson ?? (newItem as any).sizeBreakdown ?? null;
+          await deductVariantStockTx(tx, variant, absQty, itemBreakdown);
         }
       }
 
@@ -1950,6 +2078,9 @@ export class OrderService {
                 isReturn: isRet,
                 returnReason: (i as any).returnReason || 'UNSOLD',
                 restockedToMain: false,
+                sizeBreakdownJson: serializeSizeBreakdownJson(
+                  parseSizeBreakdownJson((i as any).sizeBreakdownJson ?? (i as any).sizeBreakdown)
+                ),
               };
             }),
           },
@@ -1983,6 +2114,7 @@ export class OrderService {
               restockedQty: 0,
               reason: it.returnReason || 'UNSOLD',
               status: 'IN_RETURN_STOCK',
+              sizeBreakdownJson: it.sizeBreakdownJson || null,
             },
           });
         }
@@ -2072,11 +2204,8 @@ export class OrderService {
 
       for (const item of order.items) {
         if (!item.isReturn) {
-          // Standard sold item: increment stock back into inventory
-          await tx.productVariant.update({
-            where: { id: item.variantId },
-            data: { stock: { increment: item.quantity } },
-          });
+          // Standard sold item: increment stock back into inventory (including size-wise breakdown)
+          await restoreVariantStockTx(tx, item.variantId, item.quantity, item.sizeBreakdownJson);
         } else {
           // Return item: decrement stock if it had been restocked into warehouse inventory
           const linkedReturn = returnInventoryItems.find(
@@ -2089,10 +2218,12 @@ export class OrderService {
               : 0);
 
           if (restockedQty > 0) {
-            await tx.productVariant.update({
-              where: { id: item.variantId },
-              data: { stock: { decrement: restockedQty } },
-            });
+            await decrementRestockedVariantStockTx(
+              tx,
+              item.variantId,
+              restockedQty,
+              linkedReturn?.sizeBreakdownJson || item.sizeBreakdownJson
+            );
           }
         }
       }
@@ -2819,14 +2950,10 @@ export class OrderService {
       const recordedBy = data.recordedBy || user?.name || (user?.userId ? `User #${user.userId}` : 'Cashier');
       const returnReason = (data.reason || 'Customer Request').trim();
 
-      // 4. Atomic Inventory Restoration: increment ProductVariant.stock and log in Return Inventory
+      // 4. Atomic Inventory Restoration: increment ProductVariant.stock (and sizeStockJson) and log in Return Inventory
       for (const item of activeReturnsToProcess) {
-        await tx.productVariant.update({
-          where: { id: item.variantId },
-          data: {
-            stock: { increment: item.returnQty },
-          },
-        });
+        const itemBreakdown = (item as any).sizeBreakdownJson ?? (item as any).sizeBreakdown ?? null;
+        await restoreVariantStockTx(tx, item.variantId, item.returnQty, itemBreakdown);
 
         const originalOrderItem = order.items.find((it) => it.variantId === item.variantId);
         await tx.returnInventoryItem.create({
@@ -2839,6 +2966,7 @@ export class OrderService {
             restockedQty: item.returnQty,
             reason: returnReason,
             status: 'RESTOCKED',
+            sizeBreakdownJson: serializeSizeBreakdownJson(parseSizeBreakdownJson(itemBreakdown)),
             notes: `In-store return processed (${returnId})`,
           },
         });
@@ -3048,18 +3176,9 @@ export class OrderService {
         ? Math.min(availableToRestock, restockQty)
         : availableToRestock;
 
-      // 1. Increment product variant main sellable stock if variant exists in DB
+      // 1. Increment product variant main sellable stock (and sizeStockJson) if variant exists in DB
       if (returnItem.variantId) {
-        const variantExists = await tx.productVariant.findUnique({
-          where: { id: returnItem.variantId },
-          select: { id: true },
-        });
-        if (variantExists) {
-          await tx.productVariant.update({
-            where: { id: returnItem.variantId },
-            data: { stock: { increment: qtyToApply } },
-          });
-        }
+        await restoreVariantStockTx(tx, returnItem.variantId, qtyToApply, returnItem.sizeBreakdownJson);
       }
 
       const newRestockedQty = (returnItem.restockedQty || 0) + qtyToApply;

@@ -4,6 +4,7 @@ import { SalesOrderStatus } from '@prisma/client';
 import { SalesOrderPdfService } from './sales-order-pdf.service.ts';
 import { broadcastLiveEvent, sseGateway } from '../gateways/sse.gateway.ts';
 import notificationService from './notification.service.ts';
+import { parseSizeBreakdownJson, serializeSizeBreakdownJson } from '../utils/sizeMatrix.ts';
 
 export interface CreateSalesOrderItemInput {
   variantId?: number;
@@ -16,6 +17,8 @@ export interface CreateSalesOrderItemInput {
   discount?: number;
   totalPrice?: number;
   notes?: string;
+  sizeBreakdown?: Record<string, number> | null;
+  sizeBreakdownJson?: string | null;
 }
 
 export interface CreateSalesOrderInput {
@@ -161,6 +164,9 @@ export class SalesOrderService {
             totalPrice: isReturn ? -lineTotal : lineTotal,
             isReturn,
             notes: item.notes || null,
+            sizeBreakdownJson: serializeSizeBreakdownJson(
+              parseSizeBreakdownJson((item as any).sizeBreakdownJson ?? (item as any).sizeBreakdown)
+            ),
           };
         })
       );
@@ -508,6 +514,9 @@ export class SalesOrderService {
             totalPrice: isReturn ? -lineTotal : lineTotal,
             isReturn,
             notes: item.notes || null,
+            sizeBreakdownJson: serializeSizeBreakdownJson(
+              parseSizeBreakdownJson((item as any).sizeBreakdownJson ?? (item as any).sizeBreakdown)
+            ),
           };
         })
       );

@@ -8,6 +8,7 @@ const VALID_MODULES: ReportModule[] = [
   'sales',
   'returns',
   'inventory',
+  'product-shops',
   'products',
   'materials',
   'production',
@@ -52,6 +53,11 @@ export async function getReportData(req: Request, res: Response): Promise<void> 
       success: true,
       data: report,
     });
+    return;
+  }
+
+  if (moduleParam === 'product-shops') {
+    await getProductShopDistributionReport(req, res);
     return;
   }
 
@@ -182,6 +188,11 @@ export async function downloadReportPdf(req: Request, res: Response): Promise<vo
     return;
   }
 
+  if (moduleParam === 'product-shops') {
+    await getProductShopDistributionReport(req, res);
+    return;
+  }
+
   if (moduleParam === 'monthly_invoices') {
     const queryRepId = req.query.repUserId || req.query.userId;
     const cleanRepId = queryRepId && queryRepId !== 'all' && !isNaN(Number(queryRepId)) && Number(queryRepId) > 0
@@ -288,6 +299,48 @@ export async function downloadConsolidatedReportPdf(req: Request, res: Response)
 
   pdfDoc.pipe(res);
   pdfDoc.end();
+}
+
+/**
+ * Controller handling Product-Wise Shop Quantity Distribution report data extraction.
+ * Supports date-range clamping plus optional productId, variantId, size, and shop search filters.
+ */
+export async function getProductShopDistributionReport(req: Request, res: Response): Promise<void> {
+  const dateFilter = resolveDateFilter({
+    preset: req.query.preset as string,
+    startDate: (req.query.startDate || req.query.from) as string,
+    endDate: (req.query.endDate || req.query.to) as string,
+    from: req.query.from as string,
+    to: req.query.to as string,
+  });
+
+  const rawProductId = req.query.productId ? String(req.query.productId).trim() : '';
+  const productId =
+    rawProductId && rawProductId.toUpperCase() !== 'ALL' && !isNaN(Number(rawProductId)) && Number(rawProductId) > 0
+      ? Number(rawProductId)
+      : undefined;
+
+  const rawVariantId = req.query.variantId ? String(req.query.variantId).trim() : '';
+  const variantId =
+    rawVariantId && rawVariantId.toUpperCase() !== 'ALL' && !isNaN(Number(rawVariantId)) && Number(rawVariantId) > 0
+      ? Number(rawVariantId)
+      : undefined;
+
+  const size = req.query.size ? String(req.query.size).trim() : undefined;
+  const search = req.query.search ? String(req.query.search).trim() : undefined;
+
+  const report = await reportService.getProductShopDistributionReport({
+    dateFilter,
+    productId,
+    variantId,
+    size,
+    search,
+  });
+
+  res.status(200).json({
+    success: true,
+    data: report,
+  });
 }
 
 /**

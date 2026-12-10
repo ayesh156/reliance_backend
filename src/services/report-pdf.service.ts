@@ -72,6 +72,7 @@ const MODULE_TITLES: Record<ReportModule, string> = {
   sales: 'SALES & REVENUE REPORT',
   returns: 'RETURNS & RESTOCKING AUDIT',
   inventory: 'INVENTORY & STOCK VALUATION',
+  'product-shops': 'PRODUCT SHOP DISTRIBUTION REPORT',
   products: 'PRODUCTS & SALES VELOCITY',
   materials: 'RAW MATERIALS & FABRIC LEDGER',
   production: 'GARMENT PRODUCTION & PIPELINE AUDIT',
@@ -247,6 +248,18 @@ function getModuleColumns(module: ReportModule, stageFilter?: string): (ColumnDe
         { header: 'ITEMS', width: 85, key: 'itemsSummary' },
         { header: 'QTY', width: 30, align: 'center', key: 'itemsCount' },
         { header: 'REFUND', width: 50.28, align: 'right', key: 'totalRefund', format: (v) => formatCurrency(v).replace('Rs. ', '') },
+      ];
+
+    case 'product-shops':
+      return [
+        { header: 'SHOP / CUSTOMER', width: 118, key: 'shopName' },
+        { header: 'TOWN', width: 54, key: 'town' },
+        { header: 'PRODUCT', width: 92, key: 'productName' },
+        { header: 'SIZE BREAKDOWN', width: 86, key: 'sizeBreakdown' },
+        { header: 'SOLD', width: 34, align: 'center', key: 'soldQty', sumKey: 'soldQty' },
+        { header: 'RET', width: 30, align: 'center', key: 'returnedQty', sumKey: 'returnedQty' },
+        { header: 'NET QTY', width: 38, align: 'center', key: 'netQty', sumKey: 'netQty' },
+        { header: 'NET VALUE', width: 58.28, align: 'right', key: 'totalValue', format: (v) => formatCurrency(v).replace('Rs. ', ''), sumKey: 'totalValue' },
       ];
 
     case 'inventory':

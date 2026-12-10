@@ -3,6 +3,7 @@ import { prisma } from '../lib/prisma.ts';
 import { deleteLocalFile } from '../utils/fileHandler.ts';
 import { HttpException } from '../middleware/error.middleware.ts';
 import { sanitizeSafePrice, sanitizeSafeStock, validateProductPayload, sanitizeMultiValue } from '../utils/validators.ts';
+import { parseSizeStockJson, serializeSizeStockJson, sumSizeStocks } from '../utils/sizeMatrix.ts';
 import { normalizeImageUrl } from '../utils/imageUrl.ts';
 
 
@@ -45,6 +46,8 @@ interface VariantInput {
   wholesalePrice: number;
   comparePrice?: number;
   stock?: number;
+  sizeStockJson?: string | null;
+  sizeStep?: number;
   imageUrl?: string;
   imageUrls?: string[];
   imageIndex?: number | null;
@@ -215,7 +218,11 @@ export class ProductService {
             const wholesalePrice = Math.max(0, Number(v.wholesalePrice) || 0);
             const costPrice = Math.max(0, Number(v.costPrice) || 0);
             const comparePrice = v.comparePrice ? Math.max(0, Number(v.comparePrice)) : null;
-            const stock = sanitizeSafeStock(v.stock);
+            const rawSizeJson = typeof v.sizeStockJson === 'string' ? v.sizeStockJson : (v.sizeStockJson ? JSON.stringify(v.sizeStockJson) : null);
+            const parsedSizeEntries = parseSizeStockJson(rawSizeJson);
+            const normalizedSizeStockJson = serializeSizeStockJson(parsedSizeEntries);
+            const sizeStep = Number.isFinite(Number(v.sizeStep)) && Number(v.sizeStep) >= 1 ? Math.floor(Number(v.sizeStep)) : 2;
+            const stock = parsedSizeEntries.length > 0 ? sumSizeStocks(parsedSizeEntries) : sanitizeSafeStock(v.stock);
 
             return {
               size: sanitizeMultiValue(v.size),
@@ -227,6 +234,8 @@ export class ProductService {
               wholesalePrice,
               comparePrice,
               stock,
+              sizeStockJson: normalizedSizeStockJson,
+              sizeStep,
             };
           }),
         },
@@ -441,6 +450,12 @@ export class ProductService {
           const cleanBarcode =
             v.barcode && typeof v.barcode === 'string' && v.barcode.trim() !== '' ? v.barcode.trim() : null;
 
+          const rawSizeJson = typeof v.sizeStockJson === 'string' ? v.sizeStockJson : (v.sizeStockJson ? JSON.stringify(v.sizeStockJson) : null);
+          const parsedSizeEntries = parseSizeStockJson(rawSizeJson);
+          const normalizedSizeStockJson = serializeSizeStockJson(parsedSizeEntries);
+          const sizeStep = Number.isFinite(Number(v.sizeStep)) && Number(v.sizeStep) >= 1 ? Math.floor(Number(v.sizeStep)) : 2;
+          const computedStock = parsedSizeEntries.length > 0 ? sumSizeStocks(parsedSizeEntries) : sanitizeSafeStock(v.stock);
+
           const variantData = {
             size: sanitizeMultiValue(v.size),
             color: sanitizeMultiValue(v.color),
@@ -450,7 +465,9 @@ export class ProductService {
             retailPrice: sanitizeSafePrice(v.retailPrice),
             wholesalePrice: sanitizeSafePrice(v.wholesalePrice),
             comparePrice: v.comparePrice ? sanitizeSafePrice(v.comparePrice) : null,
-            stock: sanitizeSafeStock(v.stock),
+            stock: computedStock,
+            sizeStockJson: normalizedSizeStockJson,
+            sizeStep,
           };
 
           let resolvedVariantId: number;

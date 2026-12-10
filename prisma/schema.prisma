@@ -187,6 +187,8 @@ model ProductVariant {
   wholesalePrice Float                           // Wholesale Rep Unit Price
   comparePrice   Float?                          // Strikethrough Price
   stock          Int            @default(0)
+  sizeStockJson  String?        @db.LongText @map("size_stock_json")
+  sizeStep       Int            @default(2) @map("size_step")
   
   images         ProductImage[]
   orderItems     OrderItem[]
@@ -329,6 +331,7 @@ model OrderItem {
   isReturn        Boolean        @default(false)
   returnReason    String?        @default("UNSOLD")
   restockedToMain Boolean        @default(false)
+  sizeBreakdownJson String?      @db.LongText @map("size_breakdown_json")
 
   returnInventoryItems ReturnInventoryItem[]
 
@@ -447,6 +450,7 @@ model SalesOrderItem {
   isReturn        Boolean         @default(false)
   returnReason    String?         @default("UNSOLD")
   restockedToMain Boolean         @default(false)
+  sizeBreakdownJson String?       @db.LongText @map("size_breakdown_json")
   
   notes           String?
   
@@ -474,6 +478,7 @@ model ReturnInventoryItem {
   variant      ProductVariant? @relation(fields: [variantId], references: [id], onDelete: SetNull)
   quantity     Int             @default(0)
   restockedQty Int             @default(0) @map("restocked_qty")
+  sizeBreakdownJson String?    @db.LongText @map("size_breakdown_json")
   reason       String          @default("UNSOLD") // "UNSOLD" or "DAMAGED"
   status       String          @default("IN_RETURN_STOCK") // "IN_RETURN_STOCK", "RESTOCKED", "SCRAPPED"
   notes        String?         @db.Text

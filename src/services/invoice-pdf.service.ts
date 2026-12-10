@@ -1,6 +1,7 @@
 import PDFDocument from 'pdfkit';
 import path from 'path';
 import fs from 'fs';
+import { parseSizeBreakdownJson, formatSizeBreakdownCompact } from '../utils/sizeMatrix.ts';
 
 /**
  * Format timestamp to standard 'YYYY-MM-DD' representation (e.g., '2026-10-07')
@@ -475,6 +476,9 @@ export class InvoicePdfService {
       const sizeStr = item.sizes || item.size || item.selectedSize || variantObj.sizes || variantObj.size || '';
       const colorStr = item.colors || item.color || item.selectedColor || variantObj.colors || variantObj.color || '';
       const meta = sizeStr || colorStr ? `Size: ${sizeStr || 'FREE'} | Color: ${colorStr || 'Default'}` : '';
+      const breakdownMap = parseSizeBreakdownJson(item.sizeBreakdownJson ?? item.sizeBreakdown);
+      const breakdownFormatted = formatSizeBreakdownCompact(breakdownMap, true);
+      const breakdownText = breakdownFormatted ? `Breakdown: ${breakdownFormatted}` : '';
 
       const descAvailableWidth = colWidths.desc - 6;
 
@@ -488,9 +492,19 @@ export class InvoicePdfService {
         metaHeight = doc.heightOfString(meta, { width: descAvailableWidth });
       }
 
+      let breakdownHeight = 0;
+      if (breakdownText) {
+        doc.fontSize(7.3).font('Helvetica');
+        breakdownHeight = doc.heightOfString(breakdownText, { width: descAvailableWidth });
+      }
+
       const itemDiscVal = Number(item.discount || 0);
       const discHeight = itemDiscVal > 0 ? 10 : 0;
-      const totalDescHeight = nameHeight + (meta ? metaHeight + 2 : 0) + (itemDiscVal > 0 ? discHeight + 2 : 0);
+      const totalDescHeight =
+        nameHeight +
+        (meta ? metaHeight + 2 : 0) +
+        (breakdownText ? breakdownHeight + 2 : 0) +
+        (itemDiscVal > 0 ? discHeight + 2 : 0);
       const rowHeight = Math.max(22, totalDescHeight + 8);
 
       // Safe Page Break Guard: Prevents items from printing outside A4 bounds
@@ -501,13 +515,18 @@ export class InvoicePdfService {
       doc.fontSize(8.6).font('Helvetica-Bold').fillColor('#444444').text(String(idx + 1), colX.num, curY, { width: colWidths.num, align: 'center', lineBreak: false });
       doc.font('Helvetica-Bold').fillColor('#000000').text(styleNo, colX.style + 3, curY, { width: colWidths.style - 3, lineBreak: false });
       
-      // Item Description (Title + Multi-line Variant Wrap + Item Discount)
+      // Item Description (Title + Multi-line Variant Wrap + Size Breakdown + Item Discount)
       doc.fontSize(9).font('Helvetica-Bold').fillColor('#000000').text(name, colX.desc + 3, curY, { width: descAvailableWidth });
 
       let runningY = curY + nameHeight + 2;
       if (meta) {
         doc.fontSize(7.8).font('Helvetica').fillColor('#555555').text(meta, colX.desc + 3, runningY, { width: descAvailableWidth, lineBreak: true });
         runningY += metaHeight + 2;
+      }
+
+      if (breakdownText) {
+        doc.fontSize(7.3).font('Helvetica').fillColor('#333333').text(breakdownText, colX.desc + 3, runningY, { width: descAvailableWidth, lineBreak: true });
+        runningY += breakdownHeight + 2;
       }
 
       if (itemDiscVal > 0) {
