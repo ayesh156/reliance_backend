@@ -1163,6 +1163,7 @@ export class ReportService {
         slug: true,
         searchKey: true,
         category: { select: { name: true } },
+        variants: { select: { sku: true, barcode: true } },
       },
       orderBy: { name: 'asc' },
     });
@@ -1178,13 +1179,20 @@ export class ReportService {
       }
     }
 
-    const productsList = activeProducts.map((p) => ({
-      id: p.id,
-      name: p.name,
-      styleCode: p.searchKey || p.slug || '',
-      category: p.category?.name || 'General',
-      periodQty: productPeriodQtyMap.get(p.id) || 0,
-    }));
+    const productsList = activeProducts.map((p) => {
+      const skus = Array.from(new Set((p.variants || []).map((v) => String(v.sku || '').trim()).filter(Boolean)));
+      const barcodes = Array.from(new Set((p.variants || []).map((v) => String(v.barcode || '').trim()).filter(Boolean)));
+      return {
+        id: p.id,
+        name: p.name,
+        styleCode: p.searchKey || p.slug || '',
+        skus,
+        barcodes,
+        skuText: skus.join(', '),
+        category: p.category?.name || 'General',
+        periodQty: productPeriodQtyMap.get(p.id) || 0,
+      };
+    });
 
     // 3. Aggregate shop-wise distribution rows
     interface ShopDistAccumulator {
@@ -1207,6 +1215,7 @@ export class ReportService {
       soldAmount: number;
       returnedAmount: number;
       sizeBreakdownMap: Record<string, number>;
+      saleDatesSet: Set<string>;
       lastPurchaseDate: Date;
     }
 
@@ -1293,6 +1302,7 @@ export class ReportService {
             soldAmount: 0,
             returnedAmount: 0,
             sizeBreakdownMap: {},
+            saleDatesSet: new Set<string>(),
             lastPurchaseDate: order.createdAt,
           };
           grouped.set(groupKey, acc);
@@ -1304,6 +1314,10 @@ export class ReportService {
         }
 
         acc.invoiceIds.add(order.id);
+        const orderYmd = formatColomboYMD(order.createdAt);
+        if (orderYmd) {
+          acc.saleDatesSet.add(orderYmd);
+        }
         if (!acc.invoiceNumbersSet.has(invRef)) {
           acc.invoiceNumbersSet.add(invRef);
           acc.invoiceNumbers.push(invRef);
@@ -1343,6 +1357,11 @@ export class ReportService {
         ? Object.entries(cleanedBd).map(([sz, q]) => `${sz}:${q}`).join(', ')
         : '';
 
+      const saleDates = Array.from(acc.saleDatesSet)
+        .filter(Boolean)
+        .sort((a, b) => b.localeCompare(a));
+      const saleDateText = saleDates.join(', ');
+
       return {
         customerId: acc.customerId,
         shopName: acc.shopName,
@@ -1363,6 +1382,8 @@ export class ReportService {
         sizeBreakdownMap: cleanedBd,
         sizeBreakdown,
         totalValue,
+        saleDates,
+        saleDateText,
         lastPurchaseDate: formatColomboYMD(acc.lastPurchaseDate),
       };
     });
@@ -1422,6 +1443,8 @@ export class ReportService {
           netQty: number;
           sharePercent: number;
           netValue: number;
+          saleDates: string[];
+          saleDateText: string;
           lastPurchaseDate: string;
         }>;
       }
@@ -1468,6 +1491,8 @@ export class ReportService {
         netQty: r.netQty,
         sharePercent: 0,
         netValue: r.totalValue,
+        saleDates: r.saleDates,
+        saleDateText: r.saleDateText,
         lastPurchaseDate: r.lastPurchaseDate,
       });
     }
@@ -1862,7 +1887,12 @@ export class ReportService {
    *  - Ironed & Packed / Finished: Sum of quantityFinished / quantity from GarmentFinishLog / FinishingLog where date is within range
    *  - Trend Chart: Maps multi-stage throughput (Cut, Sewn, Wash, Finish) by their respective execution dates
    */
-  async getProductionReport(dateFilter: DateFilterResult, stageFilter?: string, viewMode: string = 'all') {
+  async getProductionReport(
+    dateFilter: DateFilterResult,
+    stageFilter?: string,
+    viewMode: string = 'all',
+    productId?: number
+  ) {
     const { startDate, endDate } = dateFilter;
 
     // 1. Stage-specific timestamp queries across the active date range
@@ -1965,18 +1995,23 @@ export class ReportService {
       return { dateDisplay, timeDisplay };
     };
 
-    const totalIronedQty = periodFinishingLogs.reduce(
+    // Filter periodFinishingLogs & dailySewnReport by productId when a specific product is selected
+    const scopedFinishingLogs = productId
+      ? periodFinishingLogs.filter((f) => f.productId === productId)
+      : periodFinishingLogs;
+
+    const totalIronedQty = scopedFinishingLogs.reduce(
       (acc, f) => acc + (String(f.actionType || '').toUpperCase() === 'IRON' ? Number(f.quantity) || 0 : 0),
       0
     );
-    const totalPackedQty = periodFinishingLogs.reduce(
+    const totalPackedQty = scopedFinishingLogs.reduce(
       (acc, f) => acc + (String(f.actionType || '').toUpperCase() === 'PACK' ? Number(f.quantity) || 0 : 0),
       0
     );
     const totalFinishingOutput = totalIronedQty + totalPackedQty;
-    const finishingRecordCount = periodFinishingLogs.length;
+    const finishingRecordCount = scopedFinishingLogs.length;
 
-    const finishingItems = periodFinishingLogs.map((f) => {
+    const finishingItems = scopedFinishingLogs.map((f) => {
       const actionType: 'IRON' | 'PACK' =
         String(f.actionType || '').toUpperCase() === 'PACK' ? 'PACK' : 'IRON';
       const qty = Number(f.quantity) || 0;
@@ -2069,7 +2104,131 @@ export class ReportService {
       orderBy: { createdAt: 'desc' },
     });
 
-    let totalBatches = productionOrders.length;
+    // 2b. Build searchable productsList across all production orders & finishing logs in the period
+    const prodMetaMap = new Map<
+      number,
+      { id: number; name: string; styleCode: string; skus: string[]; barcodes: string[]; batchIds: Set<number>; totalPieces: number }
+    >();
+    const activeCatalogProducts = await prisma.product.findMany({
+      where: { isActive: true },
+      select: {
+        id: true,
+        name: true,
+        slug: true,
+        searchKey: true,
+        variants: { select: { sku: true, barcode: true } },
+      },
+    });
+    const catalogById = new Map<number, { name: string; styleCode: string; skus: string[]; barcodes: string[] }>();
+    for (const cp of activeCatalogProducts) {
+      const skus = Array.from(new Set((cp.variants || []).map((v) => String(v.sku || '').trim()).filter(Boolean)));
+      const barcodes = Array.from(new Set((cp.variants || []).map((v) => String(v.barcode || '').trim()).filter(Boolean)));
+      catalogById.set(cp.id, { name: cp.name, styleCode: cp.searchKey || cp.slug || '', skus, barcodes });
+    }
+
+    for (const batch of productionOrders) {
+      const tpEntries = parseTargetProducts((batch as any).targetProducts);
+      if (tpEntries.length > 0) {
+        for (const tp of tpEntries) {
+          const pid = Number(tp?.productId || batch.productId || 0);
+          if (!pid) continue;
+          const cat = catalogById.get(pid);
+          const pname = String(tp?.productName || cat?.name || batch.product?.name || `Product #${pid}`);
+          const pstyle = String(cat?.styleCode || '');
+          const qty = Number(tp?.quantity || 0);
+          let entry = prodMetaMap.get(pid);
+          if (!entry) {
+            entry = {
+              id: pid,
+              name: pname,
+              styleCode: pstyle,
+              skus: cat?.skus || [],
+              barcodes: cat?.barcodes || [],
+              batchIds: new Set<number>(),
+              totalPieces: 0,
+            };
+            prodMetaMap.set(pid, entry);
+          }
+          entry.batchIds.add(batch.id);
+          entry.totalPieces += qty;
+        }
+      } else if (batch.productId) {
+        const pid = batch.productId;
+        const cat = catalogById.get(pid);
+        const pname = String(batch.product?.name || cat?.name || `Product #${pid}`);
+        const pstyle = String(cat?.styleCode || '');
+        let entry = prodMetaMap.get(pid);
+        if (!entry) {
+          entry = {
+            id: pid,
+            name: pname,
+            styleCode: pstyle,
+            skus: cat?.skus || [],
+            barcodes: cat?.barcodes || [],
+            batchIds: new Set<number>(),
+            totalPieces: 0,
+          };
+          prodMetaMap.set(pid, entry);
+        }
+        entry.batchIds.add(batch.id);
+        entry.totalPieces += Number(batch.targetQuantity || 0);
+      }
+    }
+
+    for (const fl of periodFinishingLogs) {
+      if (!fl.productId) continue;
+      if (!prodMetaMap.has(fl.productId)) {
+        const cat = catalogById.get(fl.productId);
+        prodMetaMap.set(fl.productId, {
+          id: fl.productId,
+          name: String(fl.product?.name || cat?.name || `Product #${fl.productId}`),
+          styleCode: String(cat?.styleCode || ''),
+          skus: cat?.skus || [],
+          barcodes: cat?.barcodes || [],
+          batchIds: new Set<number>(),
+          totalPieces: 0,
+        });
+      }
+    }
+
+    const productsList = Array.from(prodMetaMap.values())
+      .map((p) => ({
+        id: p.id,
+        name: p.name,
+        styleCode: p.styleCode,
+        skus: p.skus,
+        barcodes: p.barcodes,
+        skuText: p.skus.join(', '),
+        batchCount: p.batchIds.size,
+        totalPieces: p.totalPieces,
+      }))
+      .sort((a, b) => {
+        if (b.totalPieces !== a.totalPieces) return b.totalPieces - a.totalPieces;
+        return a.name.localeCompare(b.name);
+      });
+
+    // Filter productionOrders by productId when provided, computing proportional split ratio for multi-product batches
+    const productScopedBatches = productId
+      ? productionOrders
+          .map((batch) => {
+            const tpEntries = parseTargetProducts((batch as any).targetProducts);
+            const matchedEntries = tpEntries.filter((tp: any) => Number(tp?.productId) === productId);
+            const matchesPrimary = batch.productId === productId;
+            if (!matchesPrimary && matchedEntries.length === 0) return null;
+
+            const totalTpQty = tpEntries.reduce((s: number, tp: any) => s + (Number(tp?.quantity) || 0), 0);
+            const matchedTpQty = matchedEntries.reduce((s: number, tp: any) => s + (Number(tp?.quantity) || 0), 0);
+            const ratio =
+              tpEntries.length > 1 && totalTpQty > 0 && matchedTpQty > 0
+                ? Math.min(1, matchedTpQty / totalTpQty)
+                : 1;
+
+            return { batch, ratio, matchedEntries };
+          })
+          .filter(Boolean) as Array<{ batch: (typeof productionOrders)[number]; ratio: number; matchedEntries: any[] }>
+      : productionOrders.map((batch) => ({ batch, ratio: 1, matchedEntries: [] as any[] }));
+
+    let totalBatches = productScopedBatches.length;
     let targetQuantity = 0;
     let totalMaterialCost = 0;
     let scrapVariance = 0;
@@ -2086,8 +2245,10 @@ export class ReportService {
       return !Number.isNaN(t) && t >= startMs && t <= endMs;
     };
 
-    const tableItems = productionOrders.map((batch) => {
-      const target = Number(batch.targetQuantity || 0);
+    const tableItems = productScopedBatches.map(({ batch, ratio, matchedEntries }) => {
+      const scaleVal = (val: number) => (ratio < 1 ? Math.round(val * ratio * 100) / 100 : val);
+      const scaleInt = (val: number) => (ratio < 1 ? Math.round(val * ratio) : val);
+      const target = scaleInt(Number(batch.targetQuantity || 0));
       const logs: any[] = Array.isArray(batch.activityLogs) ? batch.activityLogs : [];
 
       // Period-specific Sewing Line logs inside [startDate, endDate]
@@ -2406,6 +2567,30 @@ export class ReportService {
           ? Math.max(0, Math.max(totalBatchLineSent, batchSewnOutput) - totalBatchSentToWash)
           : 0;
 
+      const selectedProductMeta = productId ? prodMetaMap.get(productId) : undefined;
+      const resolvedProductName =
+        productId && matchedEntries.length > 0
+          ? String(matchedEntries[0]?.productName || selectedProductMeta?.name || batch.product?.name || 'Garment Production Order')
+          : productId && selectedProductMeta
+          ? selectedProductMeta.name
+          : batch.product?.name || 'Garment Production Order';
+
+      const scaledCutQtyYards = scaleVal(periodCutQtyYards);
+      const scaledTotalCutQtyYards = scaleVal(cutQtyYards);
+      const scaledFinishedQty = scaleInt(periodFinishedQty);
+      const scaledWashedQty = scaleInt(periodWashedQty);
+      const scaledSentToWashQty = scaleInt(periodSentToWashQty);
+      const scaledSewnQty = scaleInt(periodSewnQty);
+      const scaledLineIntakeQty = scaleInt(periodLineIntakeQty);
+      const scaledAuthoritativeLineSent = scaleInt(authoritativeLineSentQty);
+      const scaledSyncedToStockQty = scaleInt(periodSyncedToStockQty);
+      const scaledPendingSyncQty = scaleInt(periodPendingSyncQty);
+      const scaledLineWipQty = scaleInt(batchLineWipQty);
+      const scaledWashReadyQty = scaleInt(
+        String(viewMode || 'all').toLowerCase() === 'active' ? cumulativeWashReadyQty : periodWashReadyQty
+      );
+      const scaledCumulativeWashReadyQty = scaleInt(cumulativeWashReadyQty);
+
       return {
         id: batch.id,
         cuttingNo: batch.productionNo,
@@ -2417,54 +2602,55 @@ export class ReportService {
         finishingDate,
         completionDate,
         product: batch.product,
-        productName: batch.product?.name || 'Garment Production Order',
+        productName: resolvedProductName,
         productImage: batch.product?.images?.[0]?.imageUrl || null,
         sku: batch.variant?.sku || '-',
         variant: vDesc,
+        targetProducts: productId && matchedEntries.length > 0 ? matchedEntries : tpList,
         rawMaterialName,
         rolls: periodRolls,
         targetQuantity: target,
-        cutQtyYards: periodCutQtyYards,
-        cutQty: periodCutQtyYards,
-        totalCutQtyYards: cutQtyYards,
-        completedQty: periodFinishedQty,
-        finishedQty: periodFinishedQty,
-        washedQty: periodWashedQty,
-        sentToWashQty: periodSentToWashQty,
-        washReadyQty: String(viewMode || 'all').toLowerCase() === 'active' ? cumulativeWashReadyQty : periodWashReadyQty,
-        cumulativeWashReadyQty,
-        pendingAtWash: periodPendingAtWash,
-        sewnQty: periodSewnQty,
-        lineSentQty: periodLineIntakeQty,
-        sentToLineQty: periodLineIntakeQty,
-        lineIntakeQty: periodLineIntakeQty,
-        totalLineIntakeQty: authoritativeLineSentQty,
-        remainingToSew: periodRemainingToSew,
-        receivedForFinishingQty: periodReceivedForFinishingQty,
-        syncedToStockQty: periodSyncedToStockQty,
-        pendingSyncQty: periodPendingSyncQty,
-        periodSewnQty: batchPeriodSewn,
-        periodLineSentQty: batchPeriodIntake,
-        periodWashDispatchQty: batchPeriodWashDispatch,
+        cutQtyYards: scaledCutQtyYards,
+        cutQty: scaledCutQtyYards,
+        totalCutQtyYards: scaledTotalCutQtyYards,
+        completedQty: scaledFinishedQty,
+        finishedQty: scaledFinishedQty,
+        washedQty: scaledWashedQty,
+        sentToWashQty: scaledSentToWashQty,
+        washReadyQty: scaledWashReadyQty,
+        cumulativeWashReadyQty: scaledCumulativeWashReadyQty,
+        pendingAtWash: scaleInt(periodPendingAtWash),
+        sewnQty: scaledSewnQty,
+        lineSentQty: scaledLineIntakeQty,
+        sentToLineQty: scaledLineIntakeQty,
+        lineIntakeQty: scaledLineIntakeQty,
+        totalLineIntakeQty: scaledAuthoritativeLineSent,
+        remainingToSew: scaleInt(periodRemainingToSew),
+        receivedForFinishingQty: scaleInt(periodReceivedForFinishingQty),
+        syncedToStockQty: scaledSyncedToStockQty,
+        pendingSyncQty: scaledPendingSyncQty,
+        periodSewnQty: scaleInt(batchPeriodSewn),
+        periodLineSentQty: scaleInt(batchPeriodIntake),
+        periodWashDispatchQty: scaleInt(batchPeriodWashDispatch),
         hasCutInRange,
         hasLineInRange,
         hasWashInRange,
         hasFinishInRange,
         hasCompletedInRange,
-        inSewingWip: batchLineWipQty,
-        lineWipQty: batchLineWipQty,
-        ironedAndPacked: periodFinishedQty,
+        inSewingWip: scaledLineWipQty,
+        lineWipQty: scaledLineWipQty,
+        ironedAndPacked: scaledFinishedQty,
         isStockSynced: batch.isStockSynced,
         stockSyncedAt: batch.stockSyncedAt ? batch.stockSyncedAt.toISOString() : null,
         stockSyncedByRole: batch.stockSyncedByRole,
-        totalCutUnits: periodCutQtyYards,
-        totalFinishedUnits: periodFinishedQty,
-        wipUnits: batchWip,
+        totalCutUnits: scaledCutQtyYards,
+        totalFinishedUnits: scaledFinishedQty,
+        wipUnits: scaleInt(batchWip),
         cutLogsCount: batch.cutLogs?.length || 0,
         finishLogsCount: batch.finishLogs?.length || 0,
         lastCutDate: batch.cutLogs && batch.cutLogs[0] ? batch.cutLogs[0].cutDate.toISOString() : null,
         lastFinishDate: batch.finishLogs && batch.finishLogs[0] ? batch.finishLogs[0].finishDate.toISOString() : null,
-        materialCost: Math.round(batchCost * 100) / 100,
+        materialCost: Math.round(scaleVal(batchCost) * 100) / 100,
         productionDate: batch.productionDate.toISOString(),
         status: batch.status || 'CUTTING',
         notes: batch.notes,
@@ -2615,20 +2801,149 @@ export class ReportService {
     });
 
     if (isFinishingStage) {
-      // Populate 4. Finished / Packed trends strictly from FinishingLog grouped by Colombo YYYY-MM-DD
+      // Populate 4. Finished / Packed trends strictly from scopedFinishingLogs grouped by Colombo YYYY-MM-DD
       Object.keys(dateTrendsMap).forEach((k) => delete dateTrendsMap[k]);
-      periodFinishingLogs.forEach((fl) => {
+      scopedFinishingLogs.forEach((fl) => {
         const { dateDisplay } = formatColomboDateAndTime(fl.date);
         getOrInitTrend(dateDisplay).finishedQty += Number(fl.quantity) || 0;
       });
     } else if (isAllStages || normalizedViewMode === 'all') {
-      periodFinishingLogs.forEach((fl) => {
+      scopedFinishingLogs.forEach((fl) => {
         const { dateDisplay } = formatColomboDateAndTime(fl.date);
         getOrInitTrend(dateDisplay).finishedQty += Number(fl.quantity) || 0;
       });
     }
 
     const dailyTrends = Object.values(dateTrendsMap).sort((a, b) => b.date.localeCompare(a.date));
+
+    // Scope dailySewnReport items by productId when a specific product is selected
+    const scopedSewnItems = productId
+      ? (dailySewnReport.items || []).filter((item: any) => Number(item?.productId || 0) === productId)
+      : dailySewnReport.items || [];
+    const scopedSewnSummary = productId
+      ? {
+          ...dailySewnReport.summary,
+          totalSewnQty: scopedSewnItems.reduce((s: number, i: any) => s + Number(i.sewnQty ?? i.quantity ?? 0), 0),
+          totalEntries: scopedSewnItems.length,
+        }
+      : dailySewnReport.summary;
+
+    // 5c. Build 5-Stage Sequential Pipeline Journey (`stageJourney`) for selected product (or all products)
+    const formatDateRangeText = (dates: Array<string | Date | null | undefined>): string => {
+      const ymds = dates
+        .map((d) => (d ? formatColomboYMD(d) : ''))
+        .filter(Boolean)
+        .sort();
+      if (ymds.length === 0) return 'No activity';
+      const first = ymds[0];
+      const last = ymds[ymds.length - 1];
+      return first === last ? first : `${first} → ${last}`;
+    };
+
+    const cutBatches = filteredTableItems.filter((r) => Number(r.cutQtyYards || 0) > 0 || r.hasCutInRange);
+    const sewingBatches = filteredTableItems.filter(
+      (r) => Number(r.lineIntakeQty || 0) > 0 || Number(r.sewnQty || 0) > 0 || r.hasLineInRange
+    );
+    const washBatches = filteredTableItems.filter(
+      (r) => Number(r.sentToWashQty || 0) > 0 || Number(r.washedQty || 0) > 0 || r.hasWashInRange
+    );
+    const ironLogs = finishingItems.filter((f) => f.actionType === 'IRON');
+    const packLogs = finishingItems.filter((f) => f.actionType === 'PACK');
+
+    const cuttingWipPcs = filteredTableItems
+      .filter((r) => String(r.status || '').toUpperCase() === 'CUTTING' && !r.isStockSynced)
+      .reduce((s, r) => s + Number(r.targetQuantity || 0), 0);
+    const washWipPcs = Math.max(
+      0,
+      finalTotalWashDispatch - filteredTableItems.reduce((s, r) => s + Number(r.washedQty || 0), 0)
+    );
+    const ironingOutput = totalIronedQty > 0 ? totalIronedQty : finalIronedPacked;
+    const ironingWip = Math.max(0, finalInWash - ironingOutput);
+    const packingOutput = totalPackedQty > 0 ? totalPackedQty : finalFullyFinishedSynced;
+    const packingWip = Math.max(0, ironingOutput - packingOutput);
+
+    const stageJourney = [
+      {
+        stageKey: 'CUTTING' as const,
+        label: 'Cutting',
+        batchCount: cutBatches.length,
+        inputQty: finalTotalCut,
+        outputQty: finalTotalCut,
+        wipQty: cuttingWipPcs,
+        unit: 'Yards' as const,
+        completionPercent: finalTotalCut > 0 ? 100 : 0,
+        dateRangeText: formatDateRangeText(cutBatches.map((b) => b.lastCutDate || b.productionDate)),
+      },
+      {
+        stageKey: 'SEWING' as const,
+        label: 'Sewing Line',
+        batchCount: sewingBatches.length,
+        inputQty: finalTotalLineIntake,
+        outputQty: finalTotalSewn,
+        wipQty: finalInSewingWip,
+        unit: 'Pcs' as const,
+        completionPercent:
+          finalTotalLineIntake > 0
+            ? Math.min(100, Math.round((finalTotalSewn / finalTotalLineIntake) * 1000) / 10)
+            : 0,
+        dateRangeText: formatDateRangeText(sewingBatches.map((b) => b.lineActivityDate || b.stageDate)),
+      },
+      {
+        stageKey: 'WASH' as const,
+        label: 'Wash',
+        batchCount: washBatches.length,
+        inputQty: finalTotalWashDispatch,
+        outputQty: finalInWash,
+        wipQty: washWipPcs,
+        unit: 'Pcs' as const,
+        completionPercent:
+          finalTotalSewn > 0
+            ? Math.min(100, Math.round((finalInWash / finalTotalSewn) * 1000) / 10)
+            : finalInWash > 0
+            ? 100
+            : 0,
+        dateRangeText: formatDateRangeText(washBatches.map((b) => b.washDate || b.stageDate)),
+      },
+      {
+        stageKey: 'IRONING' as const,
+        label: 'Ironing',
+        batchCount: ironLogs.length > 0 ? ironLogs.length : filteredTableItems.filter((r) => Number(r.finishedQty || 0) > 0).length,
+        inputQty: finalInWash,
+        outputQty: ironingOutput,
+        wipQty: ironingWip,
+        unit: 'Pcs' as const,
+        completionPercent:
+          finalInWash > 0
+            ? Math.min(100, Math.round((ironingOutput / finalInWash) * 1000) / 10)
+            : ironingOutput > 0
+            ? 100
+            : 0,
+        dateRangeText: formatDateRangeText(ironLogs.map((l) => l.dateDisplay || l.date)),
+      },
+      {
+        stageKey: 'PACKING' as const,
+        label: 'Packed / Finished',
+        batchCount: packLogs.length > 0 ? packLogs.length : filteredTableItems.filter((r) => Boolean(r.isStockSynced)).length,
+        inputQty: ironingOutput,
+        outputQty: packingOutput,
+        wipQty: packingWip,
+        unit: 'Pcs' as const,
+        completionPercent:
+          ironingOutput > 0
+            ? Math.min(100, Math.round((packingOutput / ironingOutput) * 1000) / 10)
+            : packingOutput > 0
+            ? 100
+            : 0,
+        dateRangeText: formatDateRangeText(packLogs.map((l) => l.dateDisplay || l.date)),
+      },
+    ];
+
+    const selectedProductObj = productId ? prodMetaMap.get(productId) : undefined;
+    const selectedProductName = selectedProductObj
+      ? selectedProductObj.name
+      : productId
+      ? catalogById.get(productId)?.name || `Product #${productId}`
+      : 'All Products';
 
     // Authoritative KPI Card #5 (IRONED & PACKED) uses finishing_logs for ALL STAGES and FINISHING / PACKING,
     // and 0 for strictly upstream-only stages (CUTTING, SEWING LINE, WASHING).
@@ -2649,6 +2964,10 @@ export class ReportService {
       module: 'production',
       stageFilter: stageFilter || 'ALL STAGES',
       viewMode: normalizedViewMode,
+      productId: productId ?? null,
+      selectedProductName,
+      productsList,
+      stageJourney,
       dateFilter,
       finishingSummary: {
         totalIronedQty,
@@ -2657,11 +2976,12 @@ export class ReportService {
         recordCount: finishingRecordCount,
       },
       finishingItems,
-      sewnLogSummary: dailySewnReport.summary,
-      sewnLogItems: dailySewnReport.items,
+      sewnLogSummary: scopedSewnSummary,
+      sewnLogItems: scopedSewnItems,
       summary: {
         totalBatches: effectiveTotalBatches,
         targetQuantity,
+        selectedProductName,
         completedQuantity: effectiveIronedPacked,
         totalMaterialCost: Math.round(totalMaterialCost * 100) / 100,
         // 6-Stage Production Funnel Metrics
@@ -2691,7 +3011,7 @@ export class ReportService {
       tableItems: isFinishingStage
         ? finishingItems
         : isSewnStage
-          ? dailySewnReport.items
+          ? scopedSewnItems
           : filteredTableItems,
     };
   }
@@ -3697,7 +4017,8 @@ export class ReportService {
     categoryId?: number,
     subCategoryId?: number,
     stageFilter?: string,
-    viewMode?: string
+    viewMode?: string,
+    productId?: number
   ) {
     switch (module) {
       case 'sales':
@@ -3713,7 +4034,7 @@ export class ReportService {
       case 'materials':
         return this.getMaterialsReport(filter);
       case 'production':
-        return this.getProductionReport(filter, stageFilter, viewMode);
+        return this.getProductionReport(filter, stageFilter, viewMode, productId);
       case 'suppliers':
         return this.getSuppliersReport(filter);
       case 'audit':

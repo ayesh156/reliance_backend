@@ -100,7 +100,12 @@ export async function getReportData(req: Request, res: Response): Promise<void> 
   const querySubCategoryId = req.query.subCategoryId && req.query.subCategoryId !== 'all' ? Number(req.query.subCategoryId) : undefined;
   const queryStage = req.query.stage ? String(req.query.stage) : undefined;
   const queryViewMode = req.query.viewMode ? String(req.query.viewMode) : undefined;
-  const report = await reportService.getReportData(moduleParam, dateFilter, effectiveRepUserId, queryCategoryId, querySubCategoryId, queryStage, queryViewMode);
+  const rawProdId = req.query.productId ? String(req.query.productId).trim() : '';
+  const queryProductId =
+    rawProdId && rawProdId.toUpperCase() !== 'ALL' && !isNaN(Number(rawProdId)) && Number(rawProdId) > 0
+      ? Number(rawProdId)
+      : undefined;
+  const report = await reportService.getReportData(moduleParam, dateFilter, effectiveRepUserId, queryCategoryId, querySubCategoryId, queryStage, queryViewMode, queryProductId);
 
   res.status(200).json({
     success: true,
@@ -238,7 +243,12 @@ export async function downloadReportPdf(req: Request, res: Response): Promise<vo
   const querySubCategoryId = req.query.subCategoryId && req.query.subCategoryId !== 'all' ? Number(req.query.subCategoryId) : undefined;
   const queryStage = req.query.stage ? String(req.query.stage) : undefined;
   const queryViewMode = req.query.viewMode ? String(req.query.viewMode) : undefined;
-  const report = await reportService.getReportData(moduleParam, dateFilter, effectiveRepUserId, queryCategoryId, querySubCategoryId, queryStage, queryViewMode);
+  const rawProdId = req.query.productId ? String(req.query.productId).trim() : '';
+  const queryProductId =
+    rawProdId && rawProdId.toUpperCase() !== 'ALL' && !isNaN(Number(rawProdId)) && Number(rawProdId) > 0
+      ? Number(rawProdId)
+      : undefined;
+  const report = await reportService.getReportData(moduleParam, dateFilter, effectiveRepUserId, queryCategoryId, querySubCategoryId, queryStage, queryViewMode, queryProductId);
   const pdfDoc = ReportPdfService.generate(moduleParam, report, req.user, queryStage);
 
   const dateTag = formatColomboYMD(dateFilter.startDate);
