@@ -396,14 +396,14 @@ function getModuleColumns(module: ReportModule, stageFilter?: string): (ColumnDe
 
     case 'monthly_invoices':
       return [
-        { header: 'INV #', width: 42, key: 'invoiceNumber' },
+        { header: 'INV #', width: 40, key: 'invoiceNumber' },
         { header: 'DATE', width: 48, key: 'dateYmd', format: (d, row) => d || fmtColomboDate(row?.createdAt) },
-        { header: 'TOWN', width: 46, key: 'town', format: (v) => v || 'Unassigned' },
-        { header: 'CUSTOMER / SHOP', width: 74, key: 'customerName' },
-        { header: 'REP / ROLE', width: 50, key: 'repRoleLabel', format: (v, row) => v || `${row?.salesRep || '-'} (${row?.userRole || 'SYS'})` },
-        { header: 'SUBTOTAL', width: 42, align: 'right', key: 'subtotal', format: (v) => formatAmountNum(v), sumKey: 'subtotal' },
-        { header: 'DISC', width: 32, align: 'right', key: 'discount', format: (v) => (Number(v) > 0 ? `-${formatAmountNum(v)}` : '-'), sumKey: 'discount' },
-        { header: 'RETURNS', width: 38, align: 'right', key: 'returnedAmount', format: (v) => (Number(v) > 0 ? formatAmountNum(v) : '-'), sumKey: 'returnedAmount' },
+        { header: 'TOWN', width: 48, key: 'town', format: (v, row) => v || row?.customer?.city || row?.customer?.address || 'Unassigned' },
+        { header: 'CUSTOMER / SHOP', width: 68, key: 'customerName' },
+        { header: 'REP / ROLE', width: 46, key: 'repRoleLabel', format: (v, row) => v || `${row?.salesRep || '-'} (${row?.userRole || 'SYS'})` },
+        { header: 'SUBTOTAL', width: 48, align: 'right', key: 'subtotal', format: (v) => formatAmountNum(v), sumKey: 'subtotal' },
+        { header: 'DISC', width: 30, align: 'right', key: 'discount', format: (v) => (Number(v) > 0 ? `-${formatAmountNum(v)}` : '-'), sumKey: 'discount' },
+        { header: 'RETURNS', width: 44, align: 'right', key: 'returnedAmount', format: (v) => (Number(v) > 0 ? formatAmountNum(v) : '-'), sumKey: 'returnedAmount' },
         { header: 'NET AMT', width: 46, align: 'right', key: 'totalAmount', format: (v) => formatAmountNum(v), sumKey: 'totalAmount' },
         { header: 'PAID', width: 46, align: 'right', key: 'paidAmount', format: (v) => formatAmountNum(v), sumKey: 'paidAmount' },
         { header: 'DUE', width: 46.28, align: 'right', key: 'dueAmount', format: (v) => (Number(v) > 0 ? formatAmountNum(v) : '-'), sumKey: 'dueAmount' },

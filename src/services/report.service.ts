@@ -3891,7 +3891,14 @@ export class ReportService {
     const tableItems: any[] = [];
 
     for (const order of orders) {
-      const townLabel = (order.customer?.city || order.city || '').trim() || 'Unassigned';
+      const townLabel =
+        (
+          order.customer?.city?.trim() ||
+          order.city?.trim() ||
+          order.customer?.address?.trim() ||
+          order.shippingAddress?.trim() ||
+          ''
+        ) || 'Unassigned';
       townSet.add(townLabel);
       if (order.customer?.id && order.customer?.name) {
         customerMap.set(order.customer.id, order.customer.name);
