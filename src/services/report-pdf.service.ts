@@ -537,11 +537,16 @@ function getModuleKpiCards(
       ? totalWashReady
       : Number(sum.totalSewnOutput || 0);
 
+    const card4Label = isActiveMode ? '4. IN WASH / PENDING (WIP)' : '4. IN WASH / WASHED';
+    const card4Val = isActiveMode
+      ? Number(sum.pendingAtWashTotal ?? sum.inWashTotal ?? 0)
+      : Number(sum.inWashTotal || 0);
+
     cards.push(
       { label: '1. TOTAL CUT QTY (YARD)', value: `${formatYardsNum(sum.totalCutQtyYards || sum.totalCutPieces || sum.totalMaterialsCut || 0)} Yards` },
       { label: card2Label, value: `${formatIntCount(card2Val)} Pcs` },
       { label: card3Label, value: `${formatIntCount(card3Val)} Pcs` },
-      { label: '4. IN WASH / WASHED', value: `${formatIntCount(sum.inWashTotal || 0)} Pcs` },
+      { label: card4Label, value: `${formatIntCount(card4Val)} Pcs` },
       { label: '5. TOTAL IRONED', value: `${formatIntCount(sum.totalIronedQty || 0)} Pcs` },
       { label: '6. TOTAL PACKED', value: `${formatIntCount(sum.totalPackedQty || 0)} Pcs` }
     );
@@ -990,7 +995,9 @@ export class ReportPdfService {
         'IN STOCK': 'COMPLETED',
       };
       const shortTag = shortStageMap[normStage] ?? normStage;
-      reportTitle = shortTag ? `PRODUCTION AUDIT [${shortTag}]` : 'PRODUCTION AUDIT [ALL]';
+      const isCurrentPdf = String(reportData?.viewMode || 'all').toLowerCase() === 'active';
+      const modeTag = isCurrentPdf ? 'CURRENT' : 'ALL';
+      reportTitle = shortTag ? `PRODUCTION AUDIT [${shortTag} • ${modeTag}]` : `PRODUCTION AUDIT [${modeTag}]`;
     }
     let dateLabel = reportData.dateFilter?.presetLabel || 'All Recorded History';
     if (module === 'expenses' && (reportData.filterCategoryName || reportData.filterSubCategoryName)) {

@@ -99,13 +99,14 @@ export async function getReportData(req: Request, res: Response): Promise<void> 
   const queryCategoryId = req.query.categoryId && req.query.categoryId !== 'all' ? Number(req.query.categoryId) : undefined;
   const querySubCategoryId = req.query.subCategoryId && req.query.subCategoryId !== 'all' ? Number(req.query.subCategoryId) : undefined;
   const queryStage = req.query.stage ? String(req.query.stage) : undefined;
-  const queryViewMode = req.query.viewMode ? String(req.query.viewMode) : undefined;
+  const queryViewMode = (req.query.viewMode || req.query.mode) ? String(req.query.viewMode || req.query.mode) : undefined;
+  const querySize = req.query.size && String(req.query.size).toUpperCase() !== 'ALL' ? String(req.query.size).trim() : undefined;
   const rawProdId = req.query.productId ? String(req.query.productId).trim() : '';
   const queryProductId =
     rawProdId && rawProdId.toUpperCase() !== 'ALL' && !isNaN(Number(rawProdId)) && Number(rawProdId) > 0
       ? Number(rawProdId)
       : undefined;
-  const report = await reportService.getReportData(moduleParam, dateFilter, effectiveRepUserId, queryCategoryId, querySubCategoryId, queryStage, queryViewMode, queryProductId);
+  const report = await reportService.getReportData(moduleParam, dateFilter, effectiveRepUserId, queryCategoryId, querySubCategoryId, queryStage, queryViewMode, queryProductId, querySize);
 
   res.status(200).json({
     success: true,
@@ -242,13 +243,14 @@ export async function downloadReportPdf(req: Request, res: Response): Promise<vo
   const queryCategoryId = req.query.categoryId && req.query.categoryId !== 'all' ? Number(req.query.categoryId) : undefined;
   const querySubCategoryId = req.query.subCategoryId && req.query.subCategoryId !== 'all' ? Number(req.query.subCategoryId) : undefined;
   const queryStage = req.query.stage ? String(req.query.stage) : undefined;
-  const queryViewMode = req.query.viewMode ? String(req.query.viewMode) : undefined;
+  const queryViewMode = (req.query.viewMode || req.query.mode) ? String(req.query.viewMode || req.query.mode) : undefined;
+  const querySize = req.query.size && String(req.query.size).toUpperCase() !== 'ALL' ? String(req.query.size).trim() : undefined;
   const rawProdId = req.query.productId ? String(req.query.productId).trim() : '';
   const queryProductId =
     rawProdId && rawProdId.toUpperCase() !== 'ALL' && !isNaN(Number(rawProdId)) && Number(rawProdId) > 0
       ? Number(rawProdId)
       : undefined;
-  const report = await reportService.getReportData(moduleParam, dateFilter, effectiveRepUserId, queryCategoryId, querySubCategoryId, queryStage, queryViewMode, queryProductId);
+  const report = await reportService.getReportData(moduleParam, dateFilter, effectiveRepUserId, queryCategoryId, querySubCategoryId, queryStage, queryViewMode, queryProductId, querySize);
   const pdfDoc = ReportPdfService.generate(moduleParam, report, req.user, queryStage);
 
   const dateTag = formatColomboYMD(dateFilter.startDate);

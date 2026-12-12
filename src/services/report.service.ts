@@ -1887,13 +1887,22 @@ export class ReportService {
    *  - Ironed & Packed / Finished: Sum of quantityFinished / quantity from GarmentFinishLog / FinishingLog where date is within range
    *  - Trend Chart: Maps multi-stage throughput (Cut, Sewn, Wash, Finish) by their respective execution dates
    */
+  /**
+   * Generates the Garment Production Report across all 6 stages.
+   * Supports both Historical Audit mode ('all') and Live Remaining WIP mode ('active' / 'current'),
+   * ensuring any batch with >= 1 piece remaining at a stage is included even after partial sync/transfer.
+   */
   async getProductionReport(
     dateFilter: DateFilterResult,
     stageFilter?: string,
     viewMode: string = 'all',
-    productId?: number
+    productId?: number,
+    sizeFilter?: string
   ) {
     const { startDate, endDate } = dateFilter;
+    const rawViewMode = String(viewMode || 'all').toLowerCase().trim();
+    const normalizedViewMode: 'active' | 'all' =
+      rawViewMode === 'active' || rawViewMode === 'current' ? 'active' : 'all';
 
     // 1. Stage-specific timestamp queries across the active date range
     const [
@@ -2062,18 +2071,32 @@ export class ReportService {
       periodGarmentFinishLogs.reduce((acc, f) => acc + (Number(f.quantityFinished) || 0), 0) +
       periodFinishingLogs.reduce((acc, f) => acc + (Number(f.quantity) || 0), 0);
 
-    // 2. Fetch all Production Orders active in the period (by order date, updates, or any stage logs)
+    // 2. Fetch Production Orders:
+    // - In Current WIP mode ('active'), include ALL non-cancelled, non-completed (or unsynced) batches
+    //   created up to endDate so cross-month live WIP (e.g. partial wash/sync) is never hidden.
+    // - In Historical mode ('all') or Completed stage, scope to activity inside [startDate, endDate].
+    const isCompletedStageQuery =
+      normStageUpper === 'IN STOCK / COMPLETED' ||
+      normStageUpper === 'COMPLETED' ||
+      normStageUpper === 'IN STOCK';
     const productionOrders = await prisma.productionOrder.findMany({
-      where: {
-        OR: [
-          { productionDate: { gte: startDate, lte: endDate } },
-          { createdAt: { gte: startDate, lte: endDate } },
-          { updatedAt: { gte: startDate, lte: endDate } },
-          { cutLogs: { some: { cutDate: { gte: startDate, lte: endDate } } } },
-          { activityLogs: { some: { timestamp: { gte: startDate, lte: endDate } } } },
-          { finishLogs: { some: { finishDate: { gte: startDate, lte: endDate } } } },
-        ],
-      },
+      where:
+        normalizedViewMode === 'active' && !isCompletedStageQuery
+          ? {
+              status: { not: 'CANCELLED' },
+              createdAt: { lte: endDate },
+              OR: [{ status: { not: 'COMPLETED' } }, { isStockSynced: false }],
+            }
+          : {
+              OR: [
+                { productionDate: { gte: startDate, lte: endDate } },
+                { createdAt: { gte: startDate, lte: endDate } },
+                { updatedAt: { gte: startDate, lte: endDate } },
+                { cutLogs: { some: { cutDate: { gte: startDate, lte: endDate } } } },
+                { activityLogs: { some: { timestamp: { gte: startDate, lte: endDate } } } },
+                { finishLogs: { some: { finishDate: { gte: startDate, lte: endDate } } } },
+              ],
+            },
       include: {
         product: {
           select: {
@@ -2550,9 +2573,30 @@ export class ReportService {
       const periodWashReadyQty = Math.max(0, periodSewnQty - periodSentToWashQty);
       const cumulativeWashReadyQty = Math.max(0, batchSewnOutput - Number(batch.sentToWashQty || 0));
 
-      // Per-batch physical WIP on the Sewing Line floor (unsewn + wash-ready pieces not yet sent to Wash Plant)
-      const totalBatchLineSent = Number(batch.lineSentQty || 0);
+      // Per-stage cumulative Live Remaining WIP (>= 0) across all 5 production stages
+      const totalBatchLineSent = authoritativeLineSentQty;
       const totalBatchSentToWash = Number(batch.sentToWashQty || 0);
+      const totalBatchWashed = Number(batch.washedQty || 0);
+      const isBatchClosed =
+        batchStatusUpper === 'CANCELLED' || batchStatusUpper === 'COMPLETED' || Boolean(batch.isStockSynced);
+
+      const baseCutPcs =
+        Number(batch.cutQty || 0) > 0
+          ? Number(batch.cutQty)
+          : target > 0
+          ? target
+          : Math.round(cutQtyYards);
+
+      // 1. Remaining at Cutting: cut pieces not yet transferred to Sewing Line
+      const remainingAtCutting = isBatchClosed
+        ? 0
+        : totalBatchLineSent > 0
+        ? Math.max(0, baseCutPcs - totalBatchLineSent)
+        : batchStatusUpper === 'CUTTING' || cutQtyYards > 0 || loggedCutUnits > 0
+        ? Math.max(1, baseCutPcs)
+        : 0;
+
+      // 2. Remaining at Sewing Line: unsewn + sewn-but-wash-ready pieces not yet sent to Wash Plant
       const hasEnteredLine =
         totalBatchLineSent > 0 ||
         batchSewnOutput > 0 ||
@@ -2562,10 +2606,35 @@ export class ReportService {
             l.stage === 'LINE' ||
             ['SEND_TO_LINE', 'LINE_INTAKE', 'LOG_SEWN', 'SEWN'].includes(String(l.action || '').toUpperCase())
         );
-      const batchLineWipQty =
-        batch.status !== 'CANCELLED' && batch.status !== 'COMPLETED' && !batch.isStockSynced && hasEnteredLine
+      const remainingAtSewingLine =
+        !isBatchClosed && hasEnteredLine
           ? Math.max(0, Math.max(totalBatchLineSent, batchSewnOutput) - totalBatchSentToWash)
           : 0;
+      const cumulativeRemainingToSew = Math.max(0, totalBatchLineSent - batchSewnOutput);
+
+      // 3. Remaining at Wash Plant: sent to wash minus washed/synced to stock (e.g. 372 - 184 = 188 Pcs)
+      const remainingAtWash = isBatchClosed
+        ? 0
+        : totalBatchSentToWash > 0
+        ? Math.max(0, totalBatchSentToWash - totalBatchWashed)
+        : batchStatusUpper === 'WASHING'
+        ? Math.max(0, (target || batchSewnOutput) - totalBatchWashed)
+        : 0;
+      const isPartialWashSync = remainingAtWash >= 1 && totalBatchWashed > 0;
+
+      // 4. Remaining at Ironing & 5. Remaining at Packing
+      const remainingAtIroning = isBatchClosed
+        ? 0
+        : batchStatusUpper === 'FINISHING' || loggedFinishedUnits > 0
+        ? Math.max(0, totalBatchWashed - loggedFinishedUnits)
+        : 0;
+      const remainingAtPacking = isBatchClosed
+        ? 0
+        : batchStatusUpper === 'FINISHED_PENDING_STOCK' || (!batch.isStockSynced && loggedFinishedUnits > 0)
+        ? Math.max(1, loggedFinishedUnits || Number(batch.completedQty || 0))
+        : 0;
+
+      const batchLineWipQty = remainingAtSewingLine;
 
       const selectedProductMeta = productId ? prodMetaMap.get(productId) : undefined;
       const resolvedProductName =
@@ -2575,19 +2644,22 @@ export class ReportService {
           ? selectedProductMeta.name
           : batch.product?.name || 'Garment Production Order';
 
-      const scaledCutQtyYards = scaleVal(periodCutQtyYards);
+      const isActiveMode = normalizedViewMode === 'active';
+      const scaledCutQtyYards = scaleVal(isActiveMode ? cutQtyYards : periodCutQtyYards);
       const scaledTotalCutQtyYards = scaleVal(cutQtyYards);
-      const scaledFinishedQty = scaleInt(periodFinishedQty);
-      const scaledWashedQty = scaleInt(periodWashedQty);
-      const scaledSentToWashQty = scaleInt(periodSentToWashQty);
-      const scaledSewnQty = scaleInt(periodSewnQty);
-      const scaledLineIntakeQty = scaleInt(periodLineIntakeQty);
+      const scaledFinishedQty = scaleInt(isActiveMode ? batchFinishedUnits : periodFinishedQty);
+      const scaledWashedQty = scaleInt(isActiveMode ? totalBatchWashed : periodWashedQty);
+      const scaledSentToWashQty = scaleInt(isActiveMode ? totalBatchSentToWash : periodSentToWashQty);
+      const scaledPendingAtWash = scaleInt(isActiveMode ? remainingAtWash : periodPendingAtWash);
+      const scaledSewnQty = scaleInt(isActiveMode ? batchSewnOutput : periodSewnQty);
+      const scaledLineIntakeQty = scaleInt(isActiveMode ? totalBatchLineSent : periodLineIntakeQty);
+      const scaledRemainingToSew = scaleInt(isActiveMode ? cumulativeRemainingToSew : periodRemainingToSew);
       const scaledAuthoritativeLineSent = scaleInt(authoritativeLineSentQty);
       const scaledSyncedToStockQty = scaleInt(periodSyncedToStockQty);
       const scaledPendingSyncQty = scaleInt(periodPendingSyncQty);
       const scaledLineWipQty = scaleInt(batchLineWipQty);
       const scaledWashReadyQty = scaleInt(
-        String(viewMode || 'all').toLowerCase() === 'active' ? cumulativeWashReadyQty : periodWashReadyQty
+        isActiveMode ? cumulativeWashReadyQty : periodWashReadyQty
       );
       const scaledCumulativeWashReadyQty = scaleInt(cumulativeWashReadyQty);
 
@@ -2608,7 +2680,7 @@ export class ReportService {
         variant: vDesc,
         targetProducts: productId && matchedEntries.length > 0 ? matchedEntries : tpList,
         rawMaterialName,
-        rolls: periodRolls,
+        rolls: isActiveMode ? rolls : periodRolls,
         targetQuantity: target,
         cutQtyYards: scaledCutQtyYards,
         cutQty: scaledCutQtyYards,
@@ -2619,13 +2691,19 @@ export class ReportService {
         sentToWashQty: scaledSentToWashQty,
         washReadyQty: scaledWashReadyQty,
         cumulativeWashReadyQty: scaledCumulativeWashReadyQty,
-        pendingAtWash: scaleInt(periodPendingAtWash),
+        pendingAtWash: scaledPendingAtWash,
+        remainingAtCutting: scaleInt(remainingAtCutting),
+        remainingAtSewingLine: scaleInt(remainingAtSewingLine),
+        remainingAtWash: scaleInt(remainingAtWash),
+        remainingAtIroning: scaleInt(remainingAtIroning),
+        remainingAtPacking: scaleInt(remainingAtPacking),
+        isPartialWashSync,
         sewnQty: scaledSewnQty,
         lineSentQty: scaledLineIntakeQty,
         sentToLineQty: scaledLineIntakeQty,
         lineIntakeQty: scaledLineIntakeQty,
         totalLineIntakeQty: scaledAuthoritativeLineSent,
-        remainingToSew: scaleInt(periodRemainingToSew),
+        remainingToSew: scaledRemainingToSew,
         receivedForFinishingQty: scaleInt(periodReceivedForFinishingQty),
         syncedToStockQty: scaledSyncedToStockQty,
         pendingSyncQty: scaledPendingSyncQty,
@@ -2662,43 +2740,71 @@ export class ReportService {
       };
     });
 
-    // Apply strict period-scoped stage & viewMode filtering:
-    // - Every stage matches ONLY batches with actual activity in that stage inside [startDate, endDate] (+05:30).
-    // - 'all' (Historical Stage-Activity Audit Mode): includes progressed/COMPLETED batches that worked in that stage in the period.
-    // - 'active' (Active Only Mode): further restricts to batches currently active/pending in that stage.
-    const normalizedViewMode = String(viewMode || 'all').toLowerCase() === 'active' ? 'active' : 'all';
+    // Apply stage, viewMode, and optional size filtering:
+    // - 'active' (Current WIP Mode): includes EVERY batch with >= 1 piece remaining at the selected stage
+    //   (even if part of the batch moved to the next stage or was partially synced to sellable stock).
+    // - 'all' (Historical Stage-Activity Audit Mode): includes batches with activity inside [startDate, endDate].
+    const normSizeFilter = sizeFilter && sizeFilter.toUpperCase() !== 'ALL' ? sizeFilter.trim().toLowerCase() : '';
+    const rowMatchesSizeFilter = (r: any): boolean => {
+      if (!normSizeFilter) return true;
+      const tps = Array.isArray(r.targetProducts) ? r.targetProducts : [];
+      for (const tp of tps) {
+        if (tp?.sizeBreakdown && Object.keys(tp.sizeBreakdown).some((s) => s.toLowerCase() === normSizeFilter)) {
+          return true;
+        }
+      }
+      if (r.variant && String(r.variant).toLowerCase().includes(normSizeFilter)) return true;
+      return false;
+    };
+
     const filteredTableItems = (() => {
       const norm = String(stageFilter || 'ALL STAGES').toUpperCase();
       return tableItems.filter((r) => {
+        if (!rowMatchesSizeFilter(r)) return false;
         const st = String(r.status || '').toUpperCase();
         const isSynced = Boolean(r.isStockSynced);
 
         if (normalizedViewMode === 'active') {
           if (norm === 'ALL' || norm === 'ALL STAGES') {
-            return st !== 'COMPLETED' && !isSynced;
+            return (
+              r.remainingAtCutting >= 1 ||
+              r.remainingAtSewingLine >= 1 ||
+              r.remainingAtWash >= 1 ||
+              r.remainingAtIroning >= 1 ||
+              r.remainingAtPacking >= 1
+            );
           }
           if (norm === 'CUTTING') {
-            return r.hasCutInRange && (st === 'CUTTING' || (r.cutQtyYards > 0 && r.lineIntakeQty === 0 && r.sewnQty === 0)) && !isSynced && st !== 'COMPLETED';
+            return r.remainingAtCutting >= 1;
           }
           if (norm === 'SEWING LINE' || norm === 'SEWING' || norm === 'LINE') {
-            return r.hasLineInRange && (st === 'SEWING' || st === 'LINE' || r.lineIntakeQty > r.sentToWashQty || r.lineIntakeQty > r.sewnQty) && !isSynced && st !== 'COMPLETED';
+            return r.remainingAtSewingLine >= 1;
           }
           if (norm === 'SEWING_SEWN') {
-            return r.hasLineInRange && r.sewnQty > 0 && !isSynced && st !== 'COMPLETED';
+            return r.sewnQty > 0 && !isSynced && st !== 'COMPLETED' && st !== 'CANCELLED';
           }
           if (norm === 'SEWING_WASH_READY') {
-            return r.cumulativeWashReadyQty > 0 && !isSynced && st !== 'COMPLETED';
+            return r.cumulativeWashReadyQty >= 1;
           }
           if (norm === 'WASHING' || norm === 'WASH') {
-            return r.hasWashInRange && (st === 'WASHING' || r.sentToWashQty > r.washedQty) && r.finishedQty === 0 && !isSynced && st !== 'COMPLETED';
+            return r.remainingAtWash >= 1;
+          }
+          if (norm === 'IRONING') {
+            return r.remainingAtIroning >= 1;
           }
           if (norm === 'FINISHING / PACKING' || norm === 'FINISHING' || norm === 'PACKING') {
-            return r.hasFinishInRange && (st === 'FINISHING' || st === 'FINISHED_PENDING_STOCK' || (r.finishedQty > 0 && !isSynced && st !== 'COMPLETED'));
+            return r.remainingAtIroning >= 1 || r.remainingAtPacking >= 1;
           }
           if (norm === 'IN STOCK / COMPLETED' || norm === 'COMPLETED' || norm === 'IN STOCK') {
             return r.hasCompletedInRange && (isSynced || st === 'COMPLETED');
           }
-          return st !== 'COMPLETED' && !isSynced;
+          return (
+            r.remainingAtCutting >= 1 ||
+            r.remainingAtSewingLine >= 1 ||
+            r.remainingAtWash >= 1 ||
+            r.remainingAtIroning >= 1 ||
+            r.remainingAtPacking >= 1
+          );
         }
 
         // Historical Stage-Activity Audit Mode ('all') — strict in-range stage activity
@@ -2720,6 +2826,9 @@ export class ReportService {
         if (norm === 'WASHING' || norm === 'WASH') {
           return r.hasWashInRange;
         }
+        if (norm === 'IRONING') {
+          return r.hasFinishInRange || r.remainingAtIroning >= 1;
+        }
         if (norm === 'FINISHING / PACKING' || norm === 'FINISHING' || norm === 'PACKING') {
           return r.hasFinishInRange;
         }
@@ -2730,18 +2839,27 @@ export class ReportService {
       });
     })();
 
-    // 5. Compute true period-scoped funnel totals strictly from filteredTableItems
+    // 5. Compute true funnel totals strictly from filteredTableItems
     // Guarantees 100% parity between top KPI cards, table TOTAL footer row, CSV, PDF, and section floor pages.
     const finalTotalCut = Math.round(filteredTableItems.reduce((s, r) => s + Number(r.cutQtyYards || 0), 0) * 100) / 100;
     const finalTotalLineIntake = Math.round(filteredTableItems.reduce((s, r) => s + Number(r.lineIntakeQty || 0), 0) * 100) / 100;
     const finalTotalSewn = Math.round(filteredTableItems.reduce((s, r) => s + Number(r.sewnQty || 0), 0) * 100) / 100;
     const finalTotalWashDispatch = Math.round(filteredTableItems.reduce((s, r) => s + Number(r.sentToWashQty || 0), 0) * 100) / 100;
-    const finalInWash = Math.round(
-      filteredTableItems.reduce(
-        (s, r) => s + Math.max(Number(r.sentToWashQty || 0), Number(r.washedQty || 0)),
-        0
-      ) * 100
+    const finalPendingAtWash = Math.round(
+      filteredTableItems.reduce((s, r) => s + Number(r.remainingAtWash ?? r.pendingAtWash ?? 0), 0) * 100
     ) / 100;
+    const finalWashedTotal = Math.round(
+      filteredTableItems.reduce((s, r) => s + Number(r.washedQty || 0), 0) * 100
+    ) / 100;
+    const finalInWash =
+      normalizedViewMode === 'active'
+        ? finalPendingAtWash
+        : Math.round(
+            filteredTableItems.reduce(
+              (s, r) => s + Math.max(Number(r.sentToWashQty || 0), Number(r.washedQty || 0)),
+              0
+            ) * 100
+          ) / 100;
     const finalIronedPacked = Math.round(filteredTableItems.reduce((s, r) => s + Number(r.finishedQty || 0), 0) * 100) / 100;
     const finalInSewingWip = Math.round(filteredTableItems.reduce((s, r) => s + Number(r.lineWipQty || 0), 0) * 100) / 100;
     const finalWashReadyOnLine = Math.round(
@@ -2840,27 +2958,35 @@ export class ReportService {
       return first === last ? first : `${first} → ${last}`;
     };
 
-    const cutBatches = filteredTableItems.filter((r) => Number(r.cutQtyYards || 0) > 0 || r.hasCutInRange);
+    const cutBatches = filteredTableItems.filter(
+      (r) => Number(r.cutQtyYards || 0) > 0 || Number(r.remainingAtCutting || 0) > 0 || r.hasCutInRange
+    );
     const sewingBatches = filteredTableItems.filter(
-      (r) => Number(r.lineIntakeQty || 0) > 0 || Number(r.sewnQty || 0) > 0 || r.hasLineInRange
+      (r) => Number(r.lineIntakeQty || 0) > 0 || Number(r.sewnQty || 0) > 0 || Number(r.remainingAtSewingLine || 0) > 0 || r.hasLineInRange
     );
     const washBatches = filteredTableItems.filter(
-      (r) => Number(r.sentToWashQty || 0) > 0 || Number(r.washedQty || 0) > 0 || r.hasWashInRange
+      (r) => Number(r.sentToWashQty || 0) > 0 || Number(r.washedQty || 0) > 0 || Number(r.remainingAtWash || 0) > 0 || r.hasWashInRange
     );
     const ironLogs = finishingItems.filter((f) => f.actionType === 'IRON');
     const packLogs = finishingItems.filter((f) => f.actionType === 'PACK');
 
-    const cuttingWipPcs = filteredTableItems
-      .filter((r) => String(r.status || '').toUpperCase() === 'CUTTING' && !r.isStockSynced)
-      .reduce((s, r) => s + Number(r.targetQuantity || 0), 0);
-    const washWipPcs = Math.max(
-      0,
-      finalTotalWashDispatch - filteredTableItems.reduce((s, r) => s + Number(r.washedQty || 0), 0)
-    );
+    const cuttingWipPcs =
+      normalizedViewMode === 'active'
+        ? filteredTableItems.reduce((s, r) => s + Number(r.remainingAtCutting || 0), 0)
+        : filteredTableItems
+            .filter((r) => String(r.status || '').toUpperCase() === 'CUTTING' && !r.isStockSynced)
+            .reduce((s, r) => s + Number(r.targetQuantity || 0), 0);
+    const washWipPcs = finalPendingAtWash;
     const ironingOutput = totalIronedQty > 0 ? totalIronedQty : finalIronedPacked;
-    const ironingWip = Math.max(0, finalInWash - ironingOutput);
+    const ironingWip =
+      normalizedViewMode === 'active'
+        ? filteredTableItems.reduce((s, r) => s + Number(r.remainingAtIroning || 0), 0)
+        : Math.max(0, finalInWash - ironingOutput);
     const packingOutput = totalPackedQty > 0 ? totalPackedQty : finalFullyFinishedSynced;
-    const packingWip = Math.max(0, ironingOutput - packingOutput);
+    const packingWip =
+      normalizedViewMode === 'active'
+        ? filteredTableItems.reduce((s, r) => s + Number(r.remainingAtPacking || 0), 0)
+        : Math.max(0, ironingOutput - packingOutput);
 
     const stageJourney = [
       {
@@ -2995,6 +3121,9 @@ export class ReportService {
         totalSewnOutput: finalTotalSewn,
         totalForwardedToWash: finalTotalWashDispatch,
         inWashTotal: finalInWash,
+        pendingAtWashTotal: finalPendingAtWash,
+        washedTotal: finalWashedTotal,
+        washBatchCount: washBatches.length,
         ironedAndPacked: effectiveIronedPacked,
         totalIronedQty: effectiveTotalIronedQty,
         totalPackedQty: effectiveTotalPackedQty,
@@ -4025,7 +4154,8 @@ export class ReportService {
     subCategoryId?: number,
     stageFilter?: string,
     viewMode?: string,
-    productId?: number
+    productId?: number,
+    sizeFilter?: string
   ) {
     switch (module) {
       case 'sales':
@@ -4041,7 +4171,7 @@ export class ReportService {
       case 'materials':
         return this.getMaterialsReport(filter);
       case 'production':
-        return this.getProductionReport(filter, stageFilter, viewMode, productId);
+        return this.getProductionReport(filter, stageFilter, viewMode, productId, sizeFilter);
       case 'suppliers':
         return this.getSuppliersReport(filter);
       case 'audit':
