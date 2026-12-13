@@ -180,6 +180,7 @@ export class PaymentController {
   static async getCustomerCheques(req: Request, res: Response, next: NextFunction) {
     try {
       const search = typeof req.query.search === 'string' ? req.query.search : undefined;
+      const description = typeof req.query.description === 'string' ? req.query.description : undefined;
       const status = typeof req.query.status === 'string' ? req.query.status : undefined;
       const dateField = req.query.dateField === 'createdAt' ? 'createdAt' : 'chequeDate';
       const startDate = typeof req.query.startDate === 'string' ? req.query.startDate : undefined;
@@ -188,6 +189,7 @@ export class PaymentController {
 
       const result = await PaymentService.getCustomerCheques({
         search,
+        description,
         status,
         dateField,
         startDate,
@@ -210,11 +212,12 @@ export class PaymentController {
     try {
       const rawId = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id;
       const paymentId = Number(rawId);
-      const { chequeStatus, chequeDescription } = req.body;
+      const { chequeStatus, chequeDescription, paymentIds } = req.body;
 
       const result = await PaymentService.updateChequeStatus(paymentId, {
         chequeStatus,
         chequeDescription,
+        paymentIds: Array.isArray(paymentIds) ? paymentIds : undefined,
       });
 
       return sendSuccess(res, result);
@@ -231,9 +234,13 @@ export class PaymentController {
     try {
       const rawId = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id;
       const paymentId = Number(rawId);
-      const { chequeDescription } = req.body;
+      const { chequeDescription, paymentIds } = req.body;
 
-      const result = await PaymentService.updateChequeDescription(paymentId, String(chequeDescription ?? ''));
+      const result = await PaymentService.updateChequeDescription(
+        paymentId,
+        String(chequeDescription ?? ''),
+        Array.isArray(paymentIds) ? paymentIds : undefined
+      );
       return sendSuccess(res, result);
     } catch (err) {
       next(err);

@@ -1,10 +1,11 @@
 import { prisma } from '../lib/prisma.ts';
 import { HttpException } from '../middleware/error.middleware.ts';
-import { OrderSource, OrderStatus } from '@prisma/client';
+import { OrderSource, OrderStatus, ChequeStatus } from '@prisma/client';
 import { InvoicePdfService } from './invoice-pdf.service.ts';
 import { PaymentService } from './payment.service.ts';
 import { broadcastLiveEvent } from '../gateways/sse.gateway.ts';
 import { computeReconciledOrderAmounts } from '../utils/orderLedger.ts';
+import { generateChequeGroupId } from '../utils/chequeConsolidator.ts';
 import notificationService from './notification.service.ts';
 import {
   parseSizeStockJson,
@@ -446,6 +447,12 @@ export class OrderService {
                   method: sMethod,
                   reference: ref || `${sMethod} Payment`,
                   chequeDate: parsedDate,
+                  ...(sMethod === 'CHEQUE'
+                    ? {
+                        chequeStatus: ChequeStatus.PENDING,
+                        chequeGroupId: (s as any).chequeGroupId || generateChequeGroupId(),
+                      }
+                    : {}),
                 };
               });
           } else if (Array.isArray(data.cheques) && data.cheques.length > 0) {
@@ -467,13 +474,22 @@ export class OrderService {
                   method: 'CHEQUE',
                   reference: `Cheque #${c.chequeNumber || ''}${c.bankName ? ` (${c.bankName})` : ''}`.trim() || 'Cheque Payment',
                   chequeDate: parsedDate,
+                  chequeStatus: ChequeStatus.PENDING,
+                  chequeGroupId: (c as any).chequeGroupId || generateChequeGroupId(),
                 };
               });
           } else if (paid > 0) {
+            const singleMethod = String(data.paymentMethod || 'CASH').toUpperCase();
             paymentCreateEntries = [
               {
                 amount: paid,
-                method: String(data.paymentMethod || 'CASH').toUpperCase(),
+                method: singleMethod,
+                ...(singleMethod === 'CHEQUE'
+                  ? {
+                      chequeStatus: ChequeStatus.PENDING,
+                      chequeGroupId: generateChequeGroupId(),
+                    }
+                  : {}),
               },
             ];
           }
@@ -823,6 +839,8 @@ export class OrderService {
 
               // FIFO Settlement on previous unpaid/partially paid credit invoices
               let remainingToSettle = sanitizedSettledDue;
+              const posSettleMethod = String(data.paymentMethod || 'CASH').toUpperCase();
+              const posSettleChequeGroupId = posSettleMethod === 'CHEQUE' ? generateChequeGroupId() : undefined;
               const unpaidOrders = await tx.order.findMany({
                 where: {
                   customerId: custId,
@@ -854,6 +872,12 @@ export class OrderService {
                       amount: settleForThis,
                       method: data.paymentMethod || 'CASH',
                       reference: `Settled from POS Invoice #${order.id}`,
+                      ...(posSettleChequeGroupId
+                        ? {
+                            chequeStatus: ChequeStatus.PENDING,
+                            chequeGroupId: posSettleChequeGroupId,
+                          }
+                        : {}),
                       customerReceiptId: masterReceipt.id,
                     },
                   });
@@ -1843,6 +1867,8 @@ export class OrderService {
             });
 
             let remainingToSettle = settledDueToApply;
+            const updateSettleMethod = String(data.paymentMethod || 'CASH').toUpperCase();
+            const updateSettleChequeGroupId = updateSettleMethod === 'CHEQUE' ? generateChequeGroupId() : undefined;
             const unpaidOrders = await tx.order.findMany({
               where: {
                 customerId: custId,
@@ -1875,6 +1901,12 @@ export class OrderService {
                     amount: settleForThis,
                     method: data.paymentMethod || 'CASH',
                     reference: `Settled from POS Invoice #${orderId}`,
+                    ...(updateSettleChequeGroupId
+                      ? {
+                          chequeStatus: ChequeStatus.PENDING,
+                          chequeGroupId: updateSettleChequeGroupId,
+                        }
+                      : {}),
                     customerReceiptId: masterReceipt.id,
                     createdAt: new Date(),
                   },
@@ -1954,6 +1986,12 @@ export class OrderService {
               method: s.method || 'CASH',
               reference: ref || `${s.method} Payment`,
               chequeDate: parsedChequeDate,
+              ...(String(s.method || '').toUpperCase() === 'CHEQUE'
+                ? {
+                    chequeStatus: ChequeStatus.PENDING,
+                    chequeGroupId: (s as any).chequeGroupId || generateChequeGroupId(),
+                  }
+                : {}),
             };
           });
       } else if (data.cheques && Array.isArray(data.cheques) && data.cheques.length > 0) {
@@ -1969,13 +2007,22 @@ export class OrderService {
               method: 'CHEQUE',
               reference: `Cheque #${c.chequeNumber || ''}${c.bankName ? ` (${c.bankName})` : ''}`.trim() || 'Cheque Payment',
               chequeDate: parsedChqDate,
+              chequeStatus: ChequeStatus.PENDING,
+              chequeGroupId: (c as any).chequeGroupId || generateChequeGroupId(),
             };
           });
       } else if (newPaid > 0) {
+        const singleUpdateMethod = data.paymentMethod === 'CREDIT' ? 'CASH' : (data.paymentMethod || 'CASH');
         paymentCreateEntries = [
           {
             amount: newPaid,
-            method: data.paymentMethod === 'CREDIT' ? 'CASH' : (data.paymentMethod || 'CASH'),
+            method: singleUpdateMethod,
+            ...(String(singleUpdateMethod).toUpperCase() === 'CHEQUE'
+              ? {
+                  chequeStatus: ChequeStatus.PENDING,
+                  chequeGroupId: generateChequeGroupId(),
+                }
+              : {}),
           },
         ];
       }
@@ -2546,11 +2593,15 @@ export class OrderService {
       const settledInvoiceDetails: { invoiceId: number; amountSettled: number }[] = [];
 
       if (Array.isArray(payments) && payments.length > 0) {
-        // Multi-Payment Batch Queue Allocation
-        const paymentQueue = payments.map((p) => ({
-          ...p,
-          remaining: Number(p.amount) || 0,
-        }));
+        // Multi-Payment Batch Queue Allocation: assign one shared chequeGroupId per physical CHEQUE
+        const paymentQueue = payments.map((p) => {
+          const pMethodUpper = String(p.method || p.paymentMethod || 'CASH').toUpperCase();
+          return {
+            ...p,
+            remaining: Number(p.amount) || 0,
+            chequeGroupId: pMethodUpper === 'CHEQUE' ? generateChequeGroupId() : undefined,
+          };
+        });
         let pQueueIdx = 0;
 
         for (const order of unpaidOrders) {
@@ -2593,6 +2644,12 @@ export class OrderService {
                 method: curPay.method || curPay.paymentMethod || 'CASH',
                 reference: refSummary.slice(0, 255),
                 chequeDate: parsedCurChequeDate && !isNaN(parsedCurChequeDate.getTime()) ? parsedCurChequeDate : undefined,
+                ...(payMethodUpper === 'CHEQUE'
+                  ? {
+                      chequeStatus: ChequeStatus.PENDING,
+                      chequeGroupId: curPay.chequeGroupId,
+                    }
+                  : {}),
                 customerReceiptId: customerReceipt.id,
                 createdAt: curPay.paymentDate && !isNaN(new Date(curPay.paymentDate).getTime())
                   ? new Date(curPay.paymentDate)
@@ -2629,6 +2686,8 @@ export class OrderService {
         }
       } else {
         // Single payment backward-compatible flow
+        const singlePayMethod = String(paymentMethod || 'CASH').toUpperCase();
+        const singleChequeGroupId = singlePayMethod === 'CHEQUE' ? generateChequeGroupId() : undefined;
         for (const order of unpaidOrders) {
           if (remainingCash <= 0) break;
 
@@ -2660,6 +2719,12 @@ export class OrderService {
               amount: amountForThisOrder,
               method: paymentMethod || 'CASH',
               reference: notes?.trim() || 'Full Balance Settlement',
+              ...(singleChequeGroupId
+                ? {
+                    chequeStatus: ChequeStatus.PENDING,
+                    chequeGroupId: singleChequeGroupId,
+                  }
+                : {}),
               customerReceiptId: customerReceipt.id,
               createdAt: resolvedDate,
             },

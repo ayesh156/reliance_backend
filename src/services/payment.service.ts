@@ -2,6 +2,13 @@ import { prisma } from '../lib/prisma.ts';
 import { HttpException } from '../middleware/error.middleware.ts';
 import { OrderStatus, PurchasePaymentStatus, ChequeStatus } from '@prisma/client';
 import { computeReconciledOrderAmounts } from '../utils/orderLedger.ts';
+import {
+  generateChequeGroupId,
+  computePhysicalChequeGroupKey,
+  consolidatePhysicalCheques,
+  extractDescriptionTags,
+  filterConsolidatedCheques,
+} from '../utils/chequeConsolidator.ts';
 
 export interface EditPaymentDTO {
   amount?: number;
@@ -646,6 +653,7 @@ export class PaymentService {
             reference: `Cheque #${repChqNo}${repBank ? ` (${repBank})` : ''}${paymentId ? ` [Replacement for #${paymentId}]` : ''}`,
             chequeDate: repDate,
             chequeStatus: ChequeStatus.PENDING,
+            chequeGroupId: generateChequeGroupId(),
             createdAt: new Date(),
           },
         });
@@ -934,11 +942,13 @@ export class PaymentService {
   }
 
   /**
-   * Fetches all customer cheque records (including split cheques & bulk settlement cheques)
-   * with rich search, status, date-field, and customer filtering plus executive summary KPIs.
+   * Fetches all consolidated physical customer cheques (merging multi-invoice FIFO
+   * allocations into one physical cheque row) with search, description/party tag,
+   * status, date-field, and customer filtering plus executive summary KPIs.
    */
   static async getCustomerCheques(filters?: {
     search?: string;
+    description?: string;
     status?: string;
     dateField?: 'chequeDate' | 'createdAt';
     startDate?: string;
@@ -1000,69 +1010,22 @@ export class PaymentService {
       orderBy: [{ chequeDate: 'asc' }, { createdAt: 'desc' }],
     });
 
-    const now = new Date();
-    const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0, 0);
-    const endOf7Days = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 7, 23, 59, 59, 999);
-    const searchQ = (filters?.search || '').trim().toLowerCase();
+    // Consolidate multi-invoice allocation rows into one physical cheque per group
+    const consolidatedAll = consolidatePhysicalCheques(payments);
 
-    const enrichedAll = payments
-      .map((cp) => {
-        const { chequeNumber, bankName } = this.parseChequeReference(cp.reference);
-        const status = (cp.chequeStatus || ChequeStatus.PENDING) as 'PENDING' | 'CLEARED' | 'BOUNCED';
-        const maturityDate = cp.chequeDate || cp.createdAt;
-        const mDayStart = new Date(maturityDate.getFullYear(), maturityDate.getMonth(), maturityDate.getDate(), 0, 0, 0, 0);
-        const isOverdue = status === 'PENDING' && mDayStart < startOfToday;
-        const daysUntilMaturity = Math.round((mDayStart.getTime() - startOfToday.getTime()) / (1000 * 60 * 60 * 24));
+    // Extract deduplicated party/description tags across the date/customer scope
+    const { descriptionTags, emptyDescriptionCount, emptyDescriptionAmount } =
+      extractDescriptionTags(consolidatedAll);
 
-        const customerName = cp.order.customer?.name || cp.order.customerName || 'Walk-in Customer';
-        const customerPhone = cp.order.customer?.phone || cp.order.customerPhone || '-';
-        const invoiceNumber = cp.order.invoiceNumber || `INV${cp.order.id}`;
+    // Apply description/party tag & search filters
+    const filteredAll = filterConsolidatedCheques(consolidatedAll, {
+      description: filters?.description,
+      search: filters?.search,
+    });
 
-        return {
-          id: cp.id,
-          orderId: cp.orderId,
-          invoiceNumber,
-          customerId: cp.order.customerId,
-          customerName,
-          customerPhone,
-          customerAddress: cp.order.customer?.address || null,
-          customerCity: cp.order.customer?.city || null,
-          customerCurrentDue: Math.round((Number(cp.order.customer?.outstandingBalance) || 0) * 100) / 100,
-          receiptId: cp.customerReceiptId,
-          receiptNumber: cp.customerReceipt?.receiptNumber || null,
-          chequeNumber,
-          bankName,
-          reference: cp.reference || '',
-          amount: Math.round((Number(cp.amount) || 0) * 100) / 100,
-          chequeStatus: status,
-          chequeDescription: cp.chequeDescription || '',
-          maturityDate: maturityDate.toISOString(),
-          receivedDate: cp.createdAt.toISOString(),
-          isOverdue,
-          daysUntilMaturity,
-          isDueWithin7Days: status === 'PENDING' && maturityDate >= startOfToday && maturityDate <= endOf7Days,
-        };
-      })
-      .filter((item) => {
-        if (!searchQ) return true;
-        const haystacks = [
-          item.chequeNumber,
-          item.bankName,
-          item.reference,
-          item.chequeDescription,
-          item.customerName,
-          item.customerPhone,
-          item.invoiceNumber,
-          `#inv${item.orderId}`,
-          `inv${item.orderId}`,
-          item.receiptNumber || '',
-        ];
-        return haystacks.some((h) => h.toLowerCase().includes(searchQ));
-      });
-
-    // Compute executive summary across search/date/customer filtered set
+    // Compute executive summary across consolidated & filtered physical cheques
     const summary = {
-      totalCount: enrichedAll.length,
+      totalCount: filteredAll.length,
       totalAmount: 0,
       pendingCount: 0,
       pendingAmount: 0,
@@ -1076,7 +1039,7 @@ export class PaymentService {
       dueWithin7DaysAmount: 0,
     };
 
-    for (const item of enrichedAll) {
+    for (const item of filteredAll) {
       summary.totalAmount += item.amount;
       if (item.chequeStatus === 'PENDING') {
         summary.pendingCount += 1;
@@ -1105,9 +1068,9 @@ export class PaymentService {
     summary.overdueAmount = Math.round(summary.overdueAmount * 100) / 100;
     summary.dueWithin7DaysAmount = Math.round(summary.dueWithin7DaysAmount * 100) / 100;
 
-    // Apply status tab filter and enforce strict Maturity Date Ascending (ASC) order (nulls last, id ASC tie-breaker)
+    // Apply status tab filter and enforce strict Maturity Date Ascending (ASC) order
     const statusFilter = (filters?.status || 'ALL').toUpperCase();
-    const cheques = enrichedAll
+    const cheques = filteredAll
       .filter((item) => {
         if (statusFilter === 'ALL') return true;
         if (statusFilter === 'OVERDUE') return item.isOverdue;
@@ -1122,18 +1085,88 @@ export class PaymentService {
         return (Number(a.id) || 0) - (Number(b.id) || 0);
       });
 
-    return { summary, cheques };
+    return {
+      summary,
+      cheques,
+      descriptionTags,
+      emptyDescriptionCount,
+      emptyDescriptionAmount,
+    };
   }
 
   /**
-   * Atomically updates a customer cheque status (PENDING | CLEARED | BOUNCED) and its description.
-   * When transitioning INTO BOUNCED, reverses the cheque's paid credit on the linked invoice
-   * and atomically adds the returned cheque amount back to the customer's outstandingBalance.
-   * Includes an idempotency guard so updating description on an already-BOUNCED cheque never double-charges.
+   * Resolves all sibling `OrderPayment` rows belonging to the same physical cheque group
+   * (via `chequeGroupId`, explicit `paymentIds`, or legacy `(customer, chequeNumber, chequeDate)` key)
+   * so Clear, Return, and Note updates apply atomically across all split allocations.
+   */
+  private static async resolveSiblingChequePayments(
+    tx: any,
+    primary: any,
+    explicitPaymentIds?: number[]
+  ): Promise<any[]> {
+    const includeRel = {
+      order: {
+        include: { customer: true },
+      },
+    };
+
+    if (primary.chequeGroupId && String(primary.chequeGroupId).trim()) {
+      const siblings = await tx.orderPayment.findMany({
+        where: {
+          method: 'CHEQUE',
+          chequeGroupId: String(primary.chequeGroupId).trim(),
+        },
+        include: includeRel,
+        orderBy: { id: 'asc' },
+      });
+      if (siblings.length > 0) return siblings;
+    }
+
+    const validExplicitIds = Array.isArray(explicitPaymentIds)
+      ? Array.from(new Set(explicitPaymentIds.map((id) => Number(id)).filter((id) => !isNaN(id) && id > 0)))
+      : [];
+
+    if (validExplicitIds.length > 1) {
+      const siblings = await tx.orderPayment.findMany({
+        where: {
+          id: { in: validExplicitIds },
+          method: 'CHEQUE',
+        },
+        include: includeRel,
+        orderBy: { id: 'asc' },
+      });
+      if (siblings.length > 0) return siblings;
+    }
+
+    const targetKey = computePhysicalChequeGroupKey(primary);
+    if (targetKey.startsWith('single:')) {
+      return [primary];
+    }
+
+    const candidates = await tx.orderPayment.findMany({
+      where: {
+        method: 'CHEQUE',
+        order: {
+          status: { not: OrderStatus.CANCELLED },
+          ...(primary.order?.customerId ? { customerId: primary.order.customerId } : {}),
+        },
+      },
+      include: includeRel,
+      orderBy: { id: 'asc' },
+    });
+
+    const matched = candidates.filter((c: any) => computePhysicalChequeGroupKey(c) === targetKey);
+    return matched.length > 0 ? matched : [primary];
+  }
+
+  /**
+   * Atomically updates a physical customer cheque's status (PENDING | CLEARED | BOUNCED)
+   * and description across ALL sibling `OrderPayment` allocation rows in its group.
+   * Reconciles every linked invoice's `paidAmount` and `Customer.outstandingBalance` atomically.
    */
   static async updateChequeStatus(
     paymentId: number,
-    data: { chequeStatus: 'PENDING' | 'CLEARED' | 'BOUNCED' | string; chequeDescription?: string }
+    data: { chequeStatus: 'PENDING' | 'CLEARED' | 'BOUNCED' | string; chequeDescription?: string; paymentIds?: number[] }
   ) {
     if (!paymentId || isNaN(paymentId)) {
       throw new HttpException(400, 'A valid Cheque Payment ID is required.');
@@ -1162,133 +1195,168 @@ export class PaymentService {
         throw new HttpException(400, `Payment #${paymentId} is not a cheque record.`);
       }
 
-      const previousStatus = (existing.chequeStatus || ChequeStatus.PENDING) as ChequeStatus;
-      const chequeAmt = Math.round((Number(existing.amount) || 0) * 100) / 100;
-      const order = existing.order;
+      const siblings = await this.resolveSiblingChequePayments(tx, existing, data.paymentIds);
       const cleanedDesc =
         data.chequeDescription !== undefined
           ? data.chequeDescription.trim() || null
           : existing.chequeDescription;
 
-      let newOrderPaid = Number(order.paidAmount) || 0;
-      let updatedCustomerDue = order.customer ? Number(order.customer.outstandingBalance) || 0 : null;
+      let totalBouncedDelta = 0;
+      let updatedCustomerDue: number | null = existing.order?.customer
+        ? Number(existing.order.customer.outstandingBalance) || 0
+        : null;
+      let primaryUpdatedCheque: any = null;
+      let primaryNewOrderPaid = Number(existing.order?.paidAmount) || 0;
 
-      // Case A: Transitioning INTO BOUNCED from PENDING or CLEARED
-      if (targetStatus === ChequeStatus.BOUNCED && previousStatus !== ChequeStatus.BOUNCED) {
-        newOrderPaid = Math.max(0, Math.round((newOrderPaid - chequeAmt) * 100) / 100);
-        const orderTotal = Number(order.totalAmount) || 0;
+      for (const sibling of siblings) {
+        const previousStatus = (sibling.chequeStatus || ChequeStatus.PENDING) as ChequeStatus;
+        const chequeAmt = Math.round((Number(sibling.amount) || 0) * 100) / 100;
+        const order = sibling.order;
+        let newOrderPaid = Number(order.paidAmount) || 0;
 
-        await tx.order.update({
-          where: { id: order.id },
-          data: {
-            paidAmount: newOrderPaid,
-            status: newOrderPaid >= orderTotal ? OrderStatus.PAID : OrderStatus.PROCESSING,
-            updatedAt: new Date(),
-          },
-        });
+        // Case A: Transitioning INTO BOUNCED from PENDING or CLEARED
+        if (targetStatus === ChequeStatus.BOUNCED && previousStatus !== ChequeStatus.BOUNCED) {
+          newOrderPaid = Math.max(0, Math.round((newOrderPaid - chequeAmt) * 100) / 100);
+          const orderTotal = Number(order.totalAmount) || 0;
 
-        if (order.customerId) {
-          const updatedCustomer = await tx.customer.update({
-            where: { id: order.customerId },
+          await tx.order.update({
+            where: { id: order.id },
             data: {
-              outstandingBalance: {
-                increment: chequeAmt,
+              paidAmount: newOrderPaid,
+              status: newOrderPaid >= orderTotal ? OrderStatus.PAID : OrderStatus.PROCESSING,
+              updatedAt: new Date(),
+            },
+          });
+
+          if (order.customerId) {
+            const updatedCustomer = await tx.customer.update({
+              where: { id: order.customerId },
+              data: {
+                outstandingBalance: {
+                  increment: chequeAmt,
+                },
               },
-            },
-            select: { outstandingBalance: true },
-          });
-          updatedCustomerDue = Math.round((Number(updatedCustomer.outstandingBalance) || 0) * 100) / 100;
+              select: { outstandingBalance: true },
+            });
+            updatedCustomerDue = Math.round((Number(updatedCustomer.outstandingBalance) || 0) * 100) / 100;
+          }
+          totalBouncedDelta = Math.round((totalBouncedDelta + chequeAmt) * 100) / 100;
         }
-      }
-      // Case B: Already BOUNCED -> staying BOUNCED (Idempotency guard: update description only)
-      else if (targetStatus === ChequeStatus.BOUNCED && previousStatus === ChequeStatus.BOUNCED) {
-        // No order.paidAmount or customer.outstandingBalance mutation
-      }
-      // Case C: Restoring FROM BOUNCED back to PENDING or CLEARED
-      else if (previousStatus === ChequeStatus.BOUNCED && targetStatus !== ChequeStatus.BOUNCED) {
-        const orderTotal = Number(order.totalAmount) || 0;
-        const restoredPaid = Math.min(orderTotal, Math.round((newOrderPaid + chequeAmt) * 100) / 100);
-        const appliedDelta = Math.max(0, Math.round((restoredPaid - newOrderPaid) * 100) / 100);
-        newOrderPaid = restoredPaid;
+        // Case B: Already BOUNCED -> staying BOUNCED (Idempotency guard: update description only)
+        else if (targetStatus === ChequeStatus.BOUNCED && previousStatus === ChequeStatus.BOUNCED) {
+          // No order.paidAmount or customer.outstandingBalance mutation
+        }
+        // Case C: Restoring FROM BOUNCED back to PENDING or CLEARED
+        else if (previousStatus === ChequeStatus.BOUNCED && targetStatus !== ChequeStatus.BOUNCED) {
+          const orderTotal = Number(order.totalAmount) || 0;
+          const restoredPaid = Math.min(orderTotal, Math.round((newOrderPaid + chequeAmt) * 100) / 100);
+          const appliedDelta = Math.max(0, Math.round((restoredPaid - newOrderPaid) * 100) / 100);
+          newOrderPaid = restoredPaid;
 
-        await tx.order.update({
-          where: { id: order.id },
+          await tx.order.update({
+            where: { id: order.id },
+            data: {
+              paidAmount: newOrderPaid,
+              status: newOrderPaid >= orderTotal ? OrderStatus.PAID : OrderStatus.PROCESSING,
+              updatedAt: new Date(),
+            },
+          });
+
+          if (order.customerId && appliedDelta > 0) {
+            const freshCust = await tx.customer.findUnique({
+              where: { id: order.customerId },
+              select: { outstandingBalance: true },
+            });
+            const currentDue = Number(freshCust?.outstandingBalance) || 0;
+            const nextDue = Math.max(0, Math.round((currentDue - appliedDelta) * 100) / 100);
+            const updatedCustomer = await tx.customer.update({
+              where: { id: order.customerId },
+              data: {
+                outstandingBalance: nextDue,
+              },
+              select: { outstandingBalance: true },
+            });
+            updatedCustomerDue = Math.round((Number(updatedCustomer.outstandingBalance) || 0) * 100) / 100;
+          }
+        }
+        // Case D: PENDING <-> CLEARED (no paidAmount or due adjustment needed)
+
+        const updatedCheque = await tx.orderPayment.update({
+          where: { id: sibling.id },
           data: {
-            paidAmount: newOrderPaid,
-            status: newOrderPaid >= orderTotal ? OrderStatus.PAID : OrderStatus.PROCESSING,
-            updatedAt: new Date(),
+            chequeStatus: targetStatus,
+            chequeDescription: cleanedDesc,
           },
         });
 
-        if (order.customerId && appliedDelta > 0) {
-          const currentDue = Number(order.customer?.outstandingBalance) || 0;
-          const nextDue = Math.max(0, Math.round((currentDue - appliedDelta) * 100) / 100);
-          const updatedCustomer = await tx.customer.update({
-            where: { id: order.customerId },
-            data: {
-              outstandingBalance: nextDue,
-            },
-            select: { outstandingBalance: true },
-          });
-          updatedCustomerDue = Math.round((Number(updatedCustomer.outstandingBalance) || 0) * 100) / 100;
+        if (sibling.id === paymentId || !primaryUpdatedCheque) {
+          primaryUpdatedCheque = updatedCheque;
+          primaryNewOrderPaid = newOrderPaid;
         }
       }
-      // Case D: PENDING <-> CLEARED (no paidAmount or due adjustment needed)
-
-      const updatedCheque = await tx.orderPayment.update({
-        where: { id: paymentId },
-        data: {
-          chequeStatus: targetStatus,
-          chequeDescription: cleanedDesc,
-        },
-      });
 
       return {
         success: true,
         message:
-          targetStatus === ChequeStatus.BOUNCED && previousStatus !== ChequeStatus.BOUNCED
-            ? `Cheque returned (BOUNCED). Rs. ${chequeAmt.toFixed(2)} added back to customer due balance.`
-            : `Cheque status updated to ${targetStatus}.`,
-        cheque: updatedCheque,
-        orderId: order.id,
-        newPaidAmount: newOrderPaid,
-        customerId: order.customerId,
+          targetStatus === ChequeStatus.BOUNCED && totalBouncedDelta > 0
+            ? `Cheque returned (BOUNCED). Rs. ${totalBouncedDelta.toFixed(2)} added back to customer due balance.`
+            : `Cheque status updated to ${targetStatus} across ${siblings.length} allocation${siblings.length > 1 ? 's' : ''}.`,
+        cheque: primaryUpdatedCheque,
+        updatedCount: siblings.length,
+        orderId: existing.orderId,
+        newPaidAmount: primaryNewOrderPaid,
+        customerId: existing.order?.customerId ?? null,
         customerOutstandingBalance: updatedCustomerDue,
       };
     });
   }
 
   /**
-   * Updates only the chequeDescription (@db.Text) on an existing cheque payment record.
+   * Atomically updates `chequeDescription` (@db.Text) across ALL sibling `OrderPayment`
+   * allocation rows belonging to the same physical cheque group.
    */
-  static async updateChequeDescription(paymentId: number, chequeDescription: string) {
+  static async updateChequeDescription(paymentId: number, chequeDescription: string, paymentIds?: number[]) {
     if (!paymentId || isNaN(paymentId)) {
       throw new HttpException(400, 'A valid Cheque Payment ID is required.');
     }
 
-    const existing = await prisma.orderPayment.findUnique({
-      where: { id: paymentId },
+    return await prisma.$transaction(async (tx) => {
+      const existing = await tx.orderPayment.findUnique({
+        where: { id: paymentId },
+        include: {
+          order: {
+            include: { customer: true },
+          },
+        },
+      });
+
+      if (!existing) {
+        throw new HttpException(404, `Cheque payment #${paymentId} not found.`);
+      }
+      if (existing.method !== 'CHEQUE') {
+        throw new HttpException(400, `Payment #${paymentId} is not a cheque record.`);
+      }
+
+      const siblings = await this.resolveSiblingChequePayments(tx, existing, paymentIds);
+      const siblingIds = siblings.map((s) => Number(s.id));
+      const nextDesc = chequeDescription?.trim() || null;
+
+      await tx.orderPayment.updateMany({
+        where: { id: { in: siblingIds } },
+        data: { chequeDescription: nextDesc },
+      });
+
+      const updated = await tx.orderPayment.findUnique({
+        where: { id: paymentId },
+      });
+
+      return {
+        success: true,
+        message: `Cheque description updated across ${siblingIds.length} allocation${siblingIds.length > 1 ? 's' : ''}.`,
+        updatedCount: siblingIds.length,
+        cheque: updated,
+      };
     });
-
-    if (!existing) {
-      throw new HttpException(404, `Cheque payment #${paymentId} not found.`);
-    }
-    if (existing.method !== 'CHEQUE') {
-      throw new HttpException(400, `Payment #${paymentId} is not a cheque record.`);
-    }
-
-    const updated = await prisma.orderPayment.update({
-      where: { id: paymentId },
-      data: {
-        chequeDescription: chequeDescription?.trim() || null,
-      },
-    });
-
-    return {
-      success: true,
-      message: 'Cheque description updated.',
-      cheque: updated,
-    };
   }
 }
 

@@ -348,12 +348,14 @@ model OrderPayment {
   chequeDate        DateTime?     // Cheque pass වෙන දිනය
   chequeStatus      ChequeStatus? @default(PENDING)
   chequeDescription String?       @db.Text @map("cheque_description")
+  chequeGroupId     String?       @map("cheque_group_id")
   customerReceiptId Int?              @map("customer_receipt_id")
   customerReceipt   CustomerReceipt?  @relation(fields: [customerReceiptId], references: [id], onDelete: SetNull)
   createdAt    DateTime      @default(now())
 
   @@index([method, chequeStatus])
   @@index([chequeDate])
+  @@index([chequeGroupId])
   @@map("order_payments")
 }
 

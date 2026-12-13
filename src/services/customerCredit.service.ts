@@ -1,6 +1,7 @@
 import { prisma } from '../lib/prisma.ts';
 import { ChequeStatus, OrderStatus } from '@prisma/client';
 import { HttpException } from '../middleware/error.middleware.ts';
+import { generateChequeGroupId } from '../utils/chequeConsolidator.ts';
 import { computeReconciledOrderAmounts } from '../utils/orderLedger.ts';
 import {
   extractCleanChequeNumber,
@@ -509,6 +510,7 @@ export class CustomerCreditService {
         let ref = p.reference?.trim();
         let chqDate: Date | undefined = undefined;
         let chqStatus: ChequeStatus | undefined = undefined;
+        let chqGroupId: string | undefined = undefined;
 
         if (pMethod === 'CHEQUE') {
           const chqNum = p.chequeNumber?.trim();
@@ -522,6 +524,7 @@ export class CustomerCreditService {
           }
           chqDate = parsedChqDate;
           chqStatus = ChequeStatus.PENDING;
+          chqGroupId = (p as any).chequeGroupId || generateChequeGroupId();
         } else if (!ref) {
           ref = p.notes?.trim() || reference?.trim() || notes?.trim() || 'Invoice Due Settlement';
         }
@@ -534,6 +537,7 @@ export class CustomerCreditService {
             reference: ref,
             chequeDate: chqDate,
             chequeStatus: chqStatus,
+            chequeGroupId: chqGroupId,
             customerReceiptId,
             createdAt: itemDate,
           },

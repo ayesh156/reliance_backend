@@ -337,10 +337,10 @@ function getModuleColumns(module: ReportModule, stageFilter?: string): (ColumnDe
         { header: 'CHQ #', width: 52, key: 'chequeNumber' },
         { header: 'BANK', width: 42, key: 'bankName' },
         { header: 'CHQ DATE', width: 50, key: 'chequeDate' },
-        { header: 'INV #', width: 38, key: 'invoiceNumber' },
-        { header: 'CUSTOMER', width: 72, key: 'customerName' },
+        { header: 'INV #', width: 42, key: 'invoiceNumber', format: (v, row) => v || row?.invoiceNumberText || '-' },
+        { header: 'CUSTOMER', width: 68, key: 'customerName' },
         { header: 'DESCRIPTION', width: 88.28, key: 'chequeDescription', format: (v, row) => v || row?.description || '-' },
-        { header: 'AMOUNT', width: 56, align: 'right', key: 'amount', format: (v) => formatCurrency(v).replace('Rs. ', '') },
+        { header: 'AMOUNT', width: 56, align: 'right', key: 'amount', format: (v) => formatCurrency(v).replace('Rs. ', ''), sumKey: 'amount' },
         {
           header: 'STATUS',
           width: 54,
@@ -365,11 +365,12 @@ function getModuleColumns(module: ReportModule, stageFilter?: string): (ColumnDe
           format: (v, row) => {
             const rawStatus = String(row?.statusLabel || row?.status || '').toUpperCase();
             const isRealized = rawStatus === 'REALIZED' || rawStatus === 'CLEARED' || rawStatus === 'COMPLETE';
-            const alertStr = String(v ?? row?.alert ?? '').trim();
+            const alertStr = String(v ?? row?.alert ?? '').trim().toUpperCase();
             if (isRealized || alertStr === 'N/A' || !alertStr) {
               return '';
             }
-            return alertStr;
+            if (alertStr === 'DUE_THIS_WEEK') return 'THIS WEEK';
+            return alertStr.replace(/_/g, ' ');
           },
         },
       ];
@@ -596,7 +597,8 @@ export class ReportPdfService {
     reportTitle: string,
     dateLabel: string,
     generatedTimestamp: string,
-    generatedBy: string
+    generatedBy: string,
+    filterNote?: string
   ): number {
     const headerTop = 35;
     const startX = this.startX;
@@ -640,6 +642,7 @@ export class ReportPdfService {
 
     const metaRows = [
       { label: 'PERIOD:', value: dateLabel, isBold: true },
+      ...(filterNote ? [{ label: 'FILTER / NOTE:', value: filterNote, isBold: true }] : []),
       { label: 'GENERATED:', value: generatedTimestamp, isBold: false },
       { label: 'PRINTED BY:', value: generatedBy, isBold: false },
     ];
@@ -1024,8 +1027,22 @@ export class ReportPdfService {
     const generatedTimestamp = formatReportTimestamp();
     const generatedBy = user?.name ? `${user.name} (${user.role || 'Staff'})` : 'System Administrator';
 
+    let filterNote: string | undefined = undefined;
+    if (module === 'cheques') {
+      const noteParts: string[] = [];
+      if (reportData.filterDescription) {
+        noteParts.push(reportData.filterDescription === '__EMPTY__' ? 'No Description' : reportData.filterDescription);
+      }
+      if (reportData.filterSearch) {
+        noteParts.push(`Search: "${reportData.filterSearch}"`);
+      }
+      if (noteParts.length > 0) {
+        filterNote = noteParts.join(' • ');
+      }
+    }
+
     const renderHeader = () => {
-      return this.drawHeader(doc, reportTitle, dateLabel, generatedTimestamp, generatedBy);
+      return this.drawHeader(doc, reportTitle, dateLabel, generatedTimestamp, generatedBy, filterNote);
     };
 
     let curY = renderHeader();
@@ -1076,13 +1093,19 @@ export class ReportPdfService {
       rows = rows.map((r: any) => {
         const rawStatus = String(r.statusLabel || r.status || '').toUpperCase();
         const isRealized = rawStatus === 'REALIZED' || rawStatus === 'CLEARED' || rawStatus === 'COMPLETE';
-        const rawAlert = String(r.maturityAlert ?? r.alert ?? '').trim();
+        const rawAlert = String(r.maturityAlert ?? r.alert ?? '').trim().toUpperCase();
+        const cleanAlert =
+          isRealized || rawAlert === 'N/A' || !rawAlert
+            ? ''
+            : rawAlert === 'DUE_THIS_WEEK'
+            ? 'THIS WEEK'
+            : rawAlert.replace(/_/g, ' ');
         return {
           ...r,
           status: isRealized ? 'COMPLETE' : (r.status || '-'),
           statusLabel: isRealized ? 'COMPLETE' : (r.statusLabel || r.status || '-'),
-          maturityAlert: isRealized || rawAlert === 'N/A' ? '' : rawAlert,
-          alert: isRealized || rawAlert === 'N/A' ? '' : rawAlert,
+          maturityAlert: cleanAlert,
+          alert: cleanAlert,
         };
       });
     }
@@ -1090,7 +1113,7 @@ export class ReportPdfService {
     const continuationTopY = () => 36;
     curY = this.drawTableRows(doc, columns, rows, curY, continuationTopY);
 
-    if ((module === 'production' || module === 'customers' || module === 'sales' || module === 'monthly_invoices') && rows.length > 0) {
+    if ((module === 'production' || module === 'customers' || module === 'sales' || module === 'monthly_invoices' || module === 'cheques') && rows.length > 0) {
       curY = this.drawTableTotalsRow(doc, columns, rows, curY, continuationTopY);
     }
 

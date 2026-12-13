@@ -7,6 +7,11 @@ import { PaymentService } from './payment.service.ts';
 import { OrderStatus } from '@prisma/client';
 import { computeReconciledOrderAmounts } from '../utils/orderLedger.ts';
 import {
+  consolidatePhysicalCheques,
+  extractDescriptionTags,
+  filterConsolidatedCheques,
+} from '../utils/chequeConsolidator.ts';
+import {
   parseSizeBreakdownJson,
   formatSizeBreakdownCompact,
   expandSizeRange,
@@ -3347,10 +3352,16 @@ export class ReportService {
 
   /**
    * 9. CHEQUE LEDGER & REALIZATION FORECAST REPORT
-   * Aggregates received and realized cheques, pending post-dated maturities,
-   * realization alerts (Overdue, Due This Week, Upcoming), and bounce rates.
+   * Consolidates multi-invoice cheque allocations into single physical cheque rows,
+   * extracts party/description tags, supports scoped description/search filtering,
+   * and computes realization KPIs & alerts strictly over the filtered physical cheques.
    */
-  async getChequesReport(dateFilter: DateFilterResult, repUserId?: number) {
+  async getChequesReport(
+    dateFilter: DateFilterResult,
+    repUserId?: number,
+    descriptionFilter?: string,
+    searchFilter?: string
+  ) {
     const { startDate, endDate } = dateFilter;
 
     // 1. Trigger automated reconciliation of matured post-dated cheques before compiling report
@@ -3399,6 +3410,9 @@ export class ReportService {
             status: true,
             createdAt: true,
             notes: true,
+            customerId: true,
+            customerName: true,
+            customerPhone: true,
             customer: {
               select: {
                 id: true,
@@ -3406,6 +3420,12 @@ export class ReportService {
                 phone: true,
               },
             },
+          },
+        },
+        customerReceipt: {
+          select: {
+            id: true,
+            receiptNumber: true,
           },
         },
       },
@@ -3417,6 +3437,21 @@ export class ReportService {
 
     const now = new Date();
     const todayEnd = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59, 999);
+
+    // 2. Consolidate split allocation rows into 1 record per physical cheque
+    const consolidatedAll = consolidatePhysicalCheques(chequePayments, {
+      maturedAsClearedBefore: todayEnd,
+    });
+
+    // 3. Extract deduplicated party/description tags before applying description/search filter
+    const { descriptionTags, emptyDescriptionCount, emptyDescriptionAmount } =
+      extractDescriptionTags(consolidatedAll);
+
+    // 4. Apply optional description/party tag and free-text search filters
+    const filteredItems = filterConsolidatedCheques(consolidatedAll, {
+      description: descriptionFilter,
+      search: searchFilter,
+    });
 
     let totalChequesCount = 0;
     let totalPendingAmount = 0;
@@ -3438,54 +3473,21 @@ export class ReportService {
     const bouncedCheques: any[] = [];
     const tableItems: any[] = [];
 
-    for (const cp of chequePayments) {
+    for (const chequeEntry of filteredItems) {
       totalChequesCount += 1;
-      const amt = Number(cp.amount) || 0;
-      const chqDate = cp.chequeDate ? new Date(cp.chequeDate) : new Date(cp.createdAt);
-      const chqDateStr = chqDate.toISOString().split('T')[0];
-
-      // Extract Bank Name and Cheque Number from reference if formatted
-      let chequeNumber = '-';
-      let bankName = '-';
-      if (cp.reference) {
-        const chqMatch = /Cheque\s*#?([^\s(]+)/i.exec(cp.reference);
-        if (chqMatch) {
-          chequeNumber = chqMatch[1];
-        } else {
-          chequeNumber = cp.reference.slice(0, 30);
-        }
-        const bankMatch = /\(([^)]+)\)/.exec(cp.reference);
-        if (bankMatch) {
-          bankName = bankMatch[1];
-        }
-      }
-
-      const rawStatus = cp.chequeStatus || 'PENDING';
-      // Automated Matured Cheque Inflow Determination:
-      // Any cheque whose maturity date is on or before today is treated as CLEARED / REALIZED (unless BOUNCED)
-      const isPastMaturity = chqDate.getTime() <= todayEnd.getTime();
-      const status = (rawStatus === 'PENDING' && isPastMaturity) ? 'CLEARED' : rawStatus;
-      const isRealized = status === 'CLEARED';
-      const isBounced = status === 'BOUNCED';
-      const isPending = status === 'PENDING';
-
-      // Compute maturity status for genuine upcoming pending cheques
-      let maturityAlert: 'OVERDUE' | 'DUE_THIS_WEEK' | 'UPCOMING' | 'N/A' = 'N/A';
-      let daysToMaturity = 0;
+      const amt = Number(chequeEntry.amount) || 0;
+      const isRealized = chequeEntry.status === 'CLEARED';
+      const isBounced = chequeEntry.status === 'BOUNCED';
+      const isPending = chequeEntry.status === 'PENDING';
 
       if (isPending) {
-        const diffMs = chqDate.getTime() - todayEnd.getTime();
-        daysToMaturity = Math.ceil(diffMs / (1000 * 60 * 60 * 24));
-        if (daysToMaturity < 0) {
-          maturityAlert = 'OVERDUE';
+        if (chequeEntry.maturityAlert === 'OVERDUE') {
           overdueCount += 1;
           overdueAmount += amt;
-        } else if (daysToMaturity <= 7) {
-          maturityAlert = 'DUE_THIS_WEEK';
+        } else if (chequeEntry.maturityAlert === 'DUE_THIS_WEEK') {
           dueThisWeekCount += 1;
           dueThisWeekAmount += amt;
         } else {
-          maturityAlert = 'UPCOMING';
           upcomingCount += 1;
           upcomingAmount += amt;
         }
@@ -3498,26 +3500,6 @@ export class ReportService {
         totalBouncedAmount += amt;
         bounceCount += 1;
       }
-
-      const chequeEntry = {
-        id: cp.id,
-        orderId: cp.orderId,
-        invoiceNumber: cp.order?.invoiceNumber || `INV${cp.orderId}`,
-        customerName: cp.order?.customer?.name || 'Walk-in Customer',
-        customerPhone: cp.order?.customer?.phone || '-',
-        amount: Math.round(amt * 100) / 100,
-        chequeNumber,
-        bankName,
-        chequeDate: chqDateStr,
-        createdAt: cp.createdAt.toISOString(),
-        status, // 'PENDING' | 'CLEARED' | 'BOUNCED'
-        statusLabel: isRealized ? 'REALIZED' : isBounced ? 'RETURNED' : status,
-        maturityAlert,
-        daysToMaturity,
-        reference: cp.reference || '-',
-        chequeDescription: cp.chequeDescription || '',
-        description: cp.chequeDescription || '',
-      };
 
       tableItems.push(chequeEntry);
       if (isRealized) {
@@ -3547,6 +3529,11 @@ export class ReportService {
     return {
       module: 'cheques',
       dateFilter,
+      filterDescription: descriptionFilter && descriptionFilter.toUpperCase() !== 'ALL' ? descriptionFilter.trim() : undefined,
+      filterSearch: searchFilter?.trim() || undefined,
+      descriptionTags,
+      emptyDescriptionCount,
+      emptyDescriptionAmount,
       summary: {
         totalChequesCount,
         totalPendingAmount: Math.round(totalPendingAmount * 100) / 100,
@@ -4155,7 +4142,9 @@ export class ReportService {
     stageFilter?: string,
     viewMode?: string,
     productId?: number,
-    sizeFilter?: string
+    sizeFilter?: string,
+    descriptionFilter?: string,
+    searchFilter?: string
   ) {
     switch (module) {
       case 'sales':
@@ -4177,7 +4166,7 @@ export class ReportService {
       case 'audit':
         return this.getAuditReport(filter);
       case 'cheques':
-        return this.getChequesReport(filter, repUserId);
+        return this.getChequesReport(filter, repUserId, descriptionFilter, searchFilter);
       case 'expenses':
         return this.getExpensesReport(filter, categoryId, subCategoryId);
       case 'customers':
