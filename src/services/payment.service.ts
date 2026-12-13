@@ -8,6 +8,7 @@ import {
   consolidatePhysicalCheques,
   extractDescriptionTags,
   filterConsolidatedCheques,
+  toColomboYMD,
 } from '../utils/chequeConsolidator.ts';
 
 export interface EditPaymentDTO {
@@ -379,32 +380,70 @@ export class PaymentService {
           },
         });
 
+        // 4b. If this is a CHEQUE payment, propagate shared metadata (chequeDate, createdAt/paymentDate,
+        //     chequeStatus, reference, chequeDescription) across all sibling rows in the same physical cheque group
+        //     so multi-invoice allocations stay 100% synchronized.
+        const touchedOrderIds = new Set<number>([orderPayment.orderId]);
+        if (targetMethod === 'CHEQUE') {
+          const siblings = await this.resolveSiblingChequePayments(tx, orderPayment);
+          const siblingIdsToSync = siblings.filter((s: any) => s.id !== paymentId).map((s: any) => s.id);
+          if (siblingIdsToSync.length > 0) {
+            await tx.orderPayment.updateMany({
+              where: { id: { in: siblingIdsToSync } },
+              data: {
+                method: data.method || orderPayment.method,
+                reference: formattedRef,
+                createdAt: resolvedDate,
+                ...(resolvedChequeDate !== undefined ? { chequeDate: resolvedChequeDate } : {}),
+                ...(resolvedChequeStatus !== undefined ? { chequeStatus: resolvedChequeStatus } : {}),
+                ...(data.chequeDescription !== undefined
+                  ? { chequeDescription: data.chequeDescription?.trim() || null }
+                  : {}),
+              },
+            });
+            for (const s of siblings) {
+              if (s.orderId) touchedOrderIds.add(s.orderId);
+            }
+          }
+        }
+
         // 5. Re-sync Order.paidAmount & Order.status from all valid non-BOUNCED OrderPayment rows
-        //    so even zero-delta edits (e.g. realizing a cheque or fixing legacy sync) heal the order.
-        const freshOrder = await tx.order.findUnique({
-          where: { id: orderPayment.orderId },
-          include: { payments: true },
-        });
+        //    across every affected order so status transitions (e.g. CLEARED <-> PENDING or BOUNCED)
+        //    and legacy sync drift heal atomically.
         let finalPaidAmount = newPaidAmount;
-        if (freshOrder) {
+        let customerBalanceDelta = 0;
+        for (const oid of touchedOrderIds) {
+          const freshOrder = await tx.order.findUnique({
+            where: { id: oid },
+            include: { payments: true },
+          });
+          if (!freshOrder) continue;
+          const prevOrderPaid = Number(freshOrder.paidAmount) || 0;
           const reconciled = computeReconciledOrderAmounts({
             totalAmount: freshOrder.totalAmount,
-            paidAmount: Math.max(0, newPaidAmount),
+            paidAmount: oid === orderPayment.orderId ? Math.max(0, newPaidAmount) : prevOrderPaid,
             subtotal: freshOrder.subtotal,
             discount: freshOrder.discount,
             isReturnBill: freshOrder.isReturnBill,
             notes: freshOrder.notes,
             payments: freshOrder.payments,
           });
-          finalPaidAmount = reconciled.effectivePaid;
+          if (oid === orderPayment.orderId) {
+            finalPaidAmount = reconciled.effectivePaid;
+          }
           const targetStatus =
             reconciled.effectiveDue <= 0.01 ? OrderStatus.PAID : OrderStatus.PROCESSING;
 
           if (
             Math.abs(reconciled.effectiveTotal - Number(freshOrder.totalAmount)) > 0.01 ||
-            Math.abs(reconciled.effectivePaid - Number(freshOrder.paidAmount)) > 0.01 ||
+            Math.abs(reconciled.effectivePaid - prevOrderPaid) > 0.01 ||
             freshOrder.status !== targetStatus
           ) {
+            // Track any additional paid-amount change beyond the primary delta already applied
+            if (oid !== orderPayment.orderId || resolvedChequeStatus !== undefined) {
+              const extraDelta = Math.round((reconciled.effectivePaid - (oid === orderPayment.orderId ? newPaidAmount : prevOrderPaid)) * 100) / 100;
+              customerBalanceDelta = Math.round((customerBalanceDelta + extraDelta) * 100) / 100;
+            }
             await tx.order.update({
               where: { id: freshOrder.id },
               data: {
@@ -415,6 +454,17 @@ export class PaymentService {
               },
             });
           }
+        }
+
+        if (orderPayment.order.customerId && customerBalanceDelta !== 0) {
+          await tx.customer.update({
+            where: { id: orderPayment.order.customerId },
+            data: {
+              outstandingBalance: {
+                decrement: customerBalanceDelta,
+              },
+            },
+          });
         }
 
         return {
@@ -724,9 +774,10 @@ export class PaymentService {
     reconciledCount: number;
     reconciledIds: number[];
   }> {
-    const now = new Date();
-    // Normalize to end of the current local day to ensure cheques dated for today are also matured
-    const endOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59, 999);
+    // Normalize to end of the current Sri Lanka (Asia/Colombo, UTC+5:30) calendar day
+    // so UTC server clocks never prematurely realize a future-dated post-dated cheque.
+    const todayColomboYmd = toColomboYMD(new Date());
+    const endOfToday = new Date(`${todayColomboYmd}T23:59:59.999+05:30`);
 
     const whereClause: any = {
       method: 'CHEQUE',
@@ -950,12 +1001,14 @@ export class PaymentService {
     search?: string;
     description?: string;
     status?: string;
-    dateField?: 'chequeDate' | 'createdAt';
+    dateField?: 'chequeDate' | 'createdAt' | 'maturity' | 'received';
     startDate?: string;
     endDate?: string;
     customerId?: number;
   }) {
-    const dateField = filters?.dateField === 'createdAt' ? 'createdAt' : 'chequeDate';
+    const rawDateField = String(filters?.dateField || 'chequeDate').toLowerCase();
+    const dateField: 'chequeDate' | 'createdAt' =
+      rawDateField === 'createdat' || rawDateField === 'received' ? 'createdAt' : 'chequeDate';
     const startBoundary = filters?.startDate ? this.parseLocalDayBoundary(filters.startDate, false) : null;
     const endBoundary = filters?.endDate ? this.parseLocalDayBoundary(filters.endDate, true) : null;
 
@@ -1007,7 +1060,10 @@ export class PaymentService {
           },
         },
       },
-      orderBy: [{ chequeDate: 'asc' }, { createdAt: 'desc' }],
+      orderBy:
+        dateField === 'createdAt'
+          ? [{ createdAt: 'desc' }, { id: 'desc' }]
+          : [{ chequeDate: 'asc' }, { createdAt: 'desc' }],
     });
 
     // Consolidate multi-invoice allocation rows into one physical cheque per group
@@ -1068,7 +1124,9 @@ export class PaymentService {
     summary.overdueAmount = Math.round(summary.overdueAmount * 100) / 100;
     summary.dueWithin7DaysAmount = Math.round(summary.dueWithin7DaysAmount * 100) / 100;
 
-    // Apply status tab filter and enforce strict Maturity Date Ascending (ASC) order
+    // Apply status tab filter and enforce strict sorting by active dateField:
+    // - 'chequeDate' (Maturity Date): earliest maturity first (ASC), nulls last, id ASC
+    // - 'createdAt' (Received Date): most recently received first (DESC), id DESC
     const statusFilter = (filters?.status || 'ALL').toUpperCase();
     const cheques = filteredAll
       .filter((item) => {
@@ -1077,6 +1135,14 @@ export class PaymentService {
         return item.chequeStatus === statusFilter;
       })
       .sort((a, b) => {
+        if (dateField === 'createdAt') {
+          const rA = a.receivedDate ? new Date(a.receivedDate).getTime() : 0;
+          const rB = b.receivedDate ? new Date(b.receivedDate).getTime() : 0;
+          const safeRA = isNaN(rA) ? 0 : rA;
+          const safeRB = isNaN(rB) ? 0 : rB;
+          if (safeRA !== safeRB) return safeRB - safeRA;
+          return (Number(b.id) || 0) - (Number(a.id) || 0);
+        }
         const tA = a.maturityDate ? new Date(a.maturityDate).getTime() : Infinity;
         const tB = b.maturityDate ? new Date(b.maturityDate).getTime() : Infinity;
         const safeA = isNaN(tA) ? Infinity : tA;

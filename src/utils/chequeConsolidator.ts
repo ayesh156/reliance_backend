@@ -31,6 +31,66 @@ export function generateChequeGroupId(): string {
 }
 
 /**
+ * Formats any Date or date-string into local Sri Lanka (`Asia/Colombo`, UTC+5:30)
+ * `YYYY-MM-DD`, preserving bare `YYYY-MM-DD` strings without UTC midnight drift.
+ */
+export function toColomboYMD(dateInput?: Date | string | null): string {
+  if (!dateInput) return 'nodate';
+  if (typeof dateInput === 'string') {
+    const trimmed = dateInput.trim();
+    const bareMatch = /^(\d{4}-\d{2}-\d{2})$/.exec(trimmed);
+    if (bareMatch) return bareMatch[1];
+  }
+  const d = dateInput instanceof Date ? dateInput : new Date(dateInput);
+  if (isNaN(d.getTime())) return 'nodate';
+  try {
+    return new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Asia/Colombo',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).format(d);
+  } catch {
+    const colomboMs = d.getTime() + 5.5 * 60 * 60 * 1000;
+    const cd = new Date(colomboMs);
+    const y = cd.getUTCFullYear();
+    const m = String(cd.getUTCMonth() + 1).padStart(2, '0');
+    const day = String(cd.getUTCDate()).padStart(2, '0');
+    return `${y}-${m}-${day}`;
+  }
+}
+
+/**
+ * Normalizes a cheque description / party tag, treating null, undefined, whitespace,
+ * and placeholder values (`-`, `—`, `–`, `n/a`, `none`, `null`, `undefined`) as `""`.
+ */
+export function normalizeChequeDescription(raw?: string | null): string {
+  if (raw === null || raw === undefined) return '';
+  const trimmed = String(raw).replace(/\s+/g, ' ').trim();
+  if (!trimmed) return '';
+  const lower = trimmed.toLowerCase();
+  if (
+    lower === '-' ||
+    lower === '—' ||
+    lower === '–' ||
+    lower === 'n/a' ||
+    lower === 'na' ||
+    lower === 'none' ||
+    lower === 'null' ||
+    lower === 'undefined'
+  ) {
+    return '';
+  }
+  return trimmed;
+}
+
+/**
+ * Extracts digits-only representation of a cheque number/string for resilient matching.
+ */
+function extractDigitsOnly(val?: string | null): string {
+  return String(val || '').replace(/\D+/g, '');
+}
+/**
  * Rounds a numeric value to 2 decimal places for exact currency arithmetic.
  */
 function round2(val: unknown): number {
@@ -74,7 +134,7 @@ export function parseChequeReference(
     }
   }
 
-  // Strip `| Bank: ...`, `| Mat: ...`, parentheses, and repeated "Cheque #" / "Chq #" prefixes
+  // Strip `| Bank: ...`, `| Mat: ...`, parentheses, and repeated "Cheque #" / "Chq #" / "No." prefixes
   let chqPart = withoutTags
     .replace(/\|\s*Bank:[^|]*/gi, '')
     .replace(/\|\s*Mat:[^|]*/gi, '')
@@ -82,7 +142,10 @@ export function parseChequeReference(
     .replace(/\([^)]*\)/g, '')
     .trim();
 
-  chqPart = chqPart.replace(/^(?:(?:cheque|chq)\s*#?\s*)+/i, '').trim();
+  chqPart = chqPart
+    .replace(/^(?:(?:cheque|chq)\s*(?:no\.?|num\.?)?\s*[:#-]?\s*)+/i, '')
+    .replace(/^#+\s*/, '')
+    .trim();
 
   return {
     chequeNumber: chqPart || '-',
@@ -92,15 +155,20 @@ export function parseChequeReference(
 
 /**
  * Normalizes a cheque number or reference fragment for deterministic legacy grouping:
- * strips prefixes (`Chq #`, `Cheque #`), `| Bank:...`, `| Mat:...`, spaces, and lowercases.
+ * strips prefixes (`Chq #`, `Cheque #`, `No.`), `| Bank:...`, `| Mat:...`, spaces,
+ * punctuation, and leading zeros on purely numeric values.
  */
 export function normalizeChequeNumber(rawCheque?: string | null): string {
   const { chequeNumber } = parseChequeReference(rawCheque);
   if (!chequeNumber || chequeNumber === '-') return '';
-  return chequeNumber
-    .replace(/^(?:(?:cheque|chq)\s*#?\s*)+/i, '')
-    .replace(/\s+/g, '')
+  const cleaned = chequeNumber
+    .replace(/^(?:(?:cheque|chq)\s*(?:no\.?|num\.?)?\s*[:#-]?\s*)+/i, '')
+    .replace(/[\s\-_]+/g, '')
     .toLowerCase();
+  if (/^\d+$/.test(cleaned)) {
+    return cleaned.replace(/^0+/, '') || '0';
+  }
+  return cleaned;
 }
 
 /**
@@ -117,16 +185,10 @@ function isMeaningfulChequeNumber(normalized: string): boolean {
 }
 
 /**
- * Formats a Date or date-string into `YYYY-MM-DD` (UTC-safe date slice).
+ * Formats a Date or date-string into local Sri Lanka `YYYY-MM-DD`.
  */
 function toYMD(dateInput?: Date | string | null): string {
-  if (!dateInput) return 'nodate';
-  const d = dateInput instanceof Date ? dateInput : new Date(dateInput);
-  if (isNaN(d.getTime())) return 'nodate';
-  const y = d.getFullYear();
-  const m = String(d.getMonth() + 1).padStart(2, '0');
-  const day = String(d.getDate()).padStart(2, '0');
-  return `${y}-${m}-${day}`;
+  return toColomboYMD(dateInput);
 }
 
 /**
@@ -227,7 +289,7 @@ export function consolidatePhysicalCheques(
         bankName = parsed.bankName;
       }
 
-      const desc = typeof row.chequeDescription === 'string' ? row.chequeDescription.trim() : '';
+      const desc = normalizeChequeDescription(row.chequeDescription);
       if (!chequeDescription && desc) {
         chequeDescription = desc;
       }
@@ -273,6 +335,12 @@ export function consolidatePhysicalCheques(
     const customerPhone = primary.order?.customer?.phone || primary.order?.customerPhone || '-';
     const invoiceNumberText = invoiceNumbers.join(', ') || '-';
     const chqDateYmd = toYMD(maturityDate);
+    // Compute earliest received timestamp across sibling rows for deterministic Received Date display/sorting
+    const earliestReceived = sortedRows.reduce((earliest: Date, r: any) => {
+      const d = r.createdAt ? new Date(r.createdAt) : earliest;
+      return !isNaN(d.getTime()) && d.getTime() < earliest.getTime() ? d : earliest;
+    }, new Date(primary.createdAt));
+    const receivedDateYmd = toYMD(earliestReceived);
 
     consolidated.push({
       id: Number(primary.id),
@@ -294,6 +362,7 @@ export function consolidatePhysicalCheques(
       chequeNumber,
       bankName,
       reference: primary.reference || '',
+      rawReference: primary.reference || '',
       amount: totalAmount,
       chequeStatus: effectiveStatus,
       status: effectiveStatus,
@@ -302,8 +371,9 @@ export function consolidatePhysicalCheques(
       description: chequeDescription,
       chequeDate: chqDateYmd,
       maturityDate: maturityDate.toISOString(),
-      receivedDate: new Date(primary.createdAt).toISOString(),
-      createdAt: new Date(primary.createdAt).toISOString(),
+      receivedDate: earliestReceived.toISOString(),
+      receivedDateYmd,
+      createdAt: earliestReceived.toISOString(),
       isOverdue,
       daysUntilMaturity,
       daysToMaturity: daysUntilMaturity,
@@ -329,7 +399,7 @@ export function extractDescriptionTags(cheques: any[]): {
   let emptyDescriptionAmount = 0;
 
   for (const chq of cheques) {
-    const rawDesc = String(chq.chequeDescription || chq.description || '').trim();
+    const rawDesc = normalizeChequeDescription(chq.chequeDescription ?? chq.description);
     const amt = round2(chq.amount);
     if (!rawDesc) {
       emptyDescriptionCount += 1;
@@ -337,14 +407,14 @@ export function extractDescriptionTags(cheques: any[]): {
       continue;
     }
 
-    const normKey = rawDesc.replace(/\s+/g, ' ').toLowerCase();
+    const normKey = rawDesc.toLowerCase();
     const existing = tagMap.get(normKey);
     if (existing) {
       existing.count += 1;
       existing.totalAmount = round2(existing.totalAmount + amt);
     } else {
       tagMap.set(normKey, {
-        label: rawDesc.replace(/\s+/g, ' '),
+        label: rawDesc,
         count: 1,
         totalAmount: amt,
       });
@@ -374,15 +444,17 @@ export function filterConsolidatedCheques(
 ): any[] {
   const descFilter = (filters?.description || '').trim();
   const searchQ = (filters?.search || '').trim().toLowerCase();
+  const searchDigits = extractDigitsOnly(searchQ);
+  const searchDigitsNoZero = searchDigits.replace(/^0+/, '');
 
   return cheques.filter((item) => {
     if (descFilter && descFilter.toUpperCase() !== 'ALL') {
-      const itemDesc = String(item.chequeDescription || item.description || '').trim();
+      const itemDesc = normalizeChequeDescription(item.chequeDescription ?? item.description);
       if (descFilter === '__EMPTY__') {
         if (itemDesc !== '') return false;
       } else {
-        const normItemDesc = itemDesc.replace(/\s+/g, ' ').toLowerCase();
-        const normFilter = descFilter.replace(/\s+/g, ' ').toLowerCase();
+        const normItemDesc = itemDesc.toLowerCase();
+        const normFilter = normalizeChequeDescription(descFilter).toLowerCase();
         if (normItemDesc !== normFilter && !normItemDesc.includes(normFilter)) {
           return false;
         }
@@ -391,24 +463,49 @@ export function filterConsolidatedCheques(
 
     if (searchQ) {
       const allocOrderIds = Array.isArray(item.allocations)
-        ? item.allocations.flatMap((a: any) => [`#inv${a.orderId}`, `inv${a.orderId}`, String(a.invoiceNumber || '')])
+        ? item.allocations.flatMap((a: any) => [
+            `#inv${a.orderId}`,
+            `inv${a.orderId}`,
+            String(a.orderId || ''),
+            String(a.invoiceNumber || ''),
+          ])
         : [];
+      const amountNum = Number(item.amount) || 0;
       const haystacks = [
         item.chequeNumber,
         item.bankName,
         item.reference,
+        item.rawReference,
         item.chequeDescription,
         item.customerName,
         item.customerPhone,
         item.invoiceNumber,
+        item.invoiceNumberText,
         item.receiptNumber || '',
         `#inv${item.orderId}`,
         `inv${item.orderId}`,
+        String(amountNum),
+        amountNum.toLocaleString('en-US'),
         ...allocOrderIds,
       ];
-      if (!haystacks.some((h) => String(h || '').toLowerCase().includes(searchQ))) {
-        return false;
+      const textMatch = haystacks.some((h) => String(h || '').toLowerCase().includes(searchQ));
+      if (textMatch) return true;
+
+      // Digits-only & leading-zero-stripped match for cheque numbers, amounts, and invoice IDs
+      if (searchDigits.length >= 2) {
+        const chqDigits = extractDigitsOnly(item.chequeNumber);
+        const refDigits = extractDigitsOnly(item.reference || item.rawReference);
+        const chqDigitsNoZero = chqDigits.replace(/^0+/, '');
+        if (
+          chqDigits.includes(searchDigits) ||
+          refDigits.includes(searchDigits) ||
+          (searchDigitsNoZero && chqDigitsNoZero.includes(searchDigitsNoZero))
+        ) {
+          return true;
+        }
       }
+
+      return false;
     }
 
     return true;

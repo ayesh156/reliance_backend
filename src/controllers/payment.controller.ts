@@ -182,7 +182,9 @@ export class PaymentController {
       const search = typeof req.query.search === 'string' ? req.query.search : undefined;
       const description = typeof req.query.description === 'string' ? req.query.description : undefined;
       const status = typeof req.query.status === 'string' ? req.query.status : undefined;
-      const dateField = req.query.dateField === 'createdAt' ? 'createdAt' : 'chequeDate';
+      const rawDateField = typeof req.query.dateField === 'string' ? req.query.dateField.toLowerCase() : 'chequedate';
+      const dateField: 'chequeDate' | 'createdAt' =
+        rawDateField === 'createdat' || rawDateField === 'received' ? 'createdAt' : 'chequeDate';
       const startDate = typeof req.query.startDate === 'string' ? req.query.startDate : undefined;
       const endDate = typeof req.query.endDate === 'string' ? req.query.endDate : undefined;
       const customerId = req.query.customerId ? Number(req.query.customerId) : undefined;

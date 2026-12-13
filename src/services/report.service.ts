@@ -3387,15 +3387,13 @@ export class ReportService {
         status: { not: OrderStatus.CANCELLED },
         ...repCondition,
       },
-      // Inclusive date matching: include cheques maturing in period, recorded in period,
-      // belonging to invoices issued in period (e.g. 2026 bills with 2027 post-dated cheques),
-      // or returned (BOUNCED) on orders updated in period.
-      OR: [
-        { chequeDate: { gte: startDate, lte: endDate } },
-        { createdAt: { gte: startDate, lte: endDate } },
-        { order: { createdAt: { gte: startDate, lte: endDate } } },
-        { AND: [{ chequeStatus: 'BOUNCED' }, { order: { updatedAt: { gte: startDate, lte: endDate } } }] },
-      ],
+      // Strict Maturity Date (chequeDate) period filtering:
+      // Selecting a period (e.g. "This Month") returns all cheques maturing in that window,
+      // regardless of when the cheque was originally received.
+      chequeDate: {
+        gte: startDate,
+        lte: endDate,
+      },
     };
 
     const chequePayments = await prisma.orderPayment.findMany({

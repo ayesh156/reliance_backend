@@ -5,7 +5,7 @@ import { InvoicePdfService } from './invoice-pdf.service.ts';
 import { PaymentService } from './payment.service.ts';
 import { broadcastLiveEvent } from '../gateways/sse.gateway.ts';
 import { computeReconciledOrderAmounts } from '../utils/orderLedger.ts';
-import { generateChequeGroupId } from '../utils/chequeConsolidator.ts';
+import { generateChequeGroupId, toColomboYMD } from '../utils/chequeConsolidator.ts';
 import notificationService from './notification.service.ts';
 import {
   parseSizeStockJson,
@@ -838,9 +838,21 @@ export class OrderService {
               });
 
               // FIFO Settlement on previous unpaid/partially paid credit invoices
+              // Reuse the primary CHEQUE's chequeGroupId, reference, and chequeDate so 1 physical cheque
+              // spanning the current POS invoice + previous due invoices never splits into separate rows.
               let remainingToSettle = sanitizedSettledDue;
-              const posSettleMethod = String(data.paymentMethod || 'CASH').toUpperCase();
-              const posSettleChequeGroupId = posSettleMethod === 'CHEQUE' ? generateChequeGroupId() : undefined;
+              const primaryChequeEntry = paymentCreateEntries.find(
+                (pe: any) => String(pe?.method || '').toUpperCase() === 'CHEQUE'
+              );
+              const posSettleMethod = primaryChequeEntry
+                ? 'CHEQUE'
+                : String(data.paymentMethod || 'CASH').toUpperCase();
+              const posSettleChequeGroupId = primaryChequeEntry?.chequeGroupId
+                || (posSettleMethod === 'CHEQUE' ? generateChequeGroupId() : undefined);
+              const posSettleChequeDate = primaryChequeEntry?.chequeDate ?? undefined;
+              const posSettleRef = primaryChequeEntry?.reference
+                ? String(primaryChequeEntry.reference)
+                : `Settled from POS Invoice #${order.invoiceNumber || order.id}`;
               const unpaidOrders = await tx.order.findMany({
                 where: {
                   customerId: custId,
@@ -870,10 +882,11 @@ export class OrderService {
                     data: {
                       orderId: prevOrder.id,
                       amount: settleForThis,
-                      method: data.paymentMethod || 'CASH',
-                      reference: `Settled from POS Invoice #${order.id}`,
+                      method: posSettleMethod,
+                      reference: posSettleRef,
                       ...(posSettleChequeGroupId
                         ? {
+                            chequeDate: posSettleChequeDate,
                             chequeStatus: ChequeStatus.PENDING,
                             chequeGroupId: posSettleChequeGroupId,
                           }
@@ -1866,9 +1879,36 @@ export class OrderService {
               },
             });
 
+            // Pre-resolve primary CHEQUE metadata from request payload so settled previous bills
+            // share the exact same chequeGroupId, reference, and chequeDate as the current order.
             let remainingToSettle = settledDueToApply;
-            const updateSettleMethod = String(data.paymentMethod || 'CASH').toUpperCase();
-            const updateSettleChequeGroupId = updateSettleMethod === 'CHEQUE' ? generateChequeGroupId() : undefined;
+            const splitChq = Array.isArray(data.splitPayments)
+              ? data.splitPayments.find((s: any) => String(s?.method || '').toUpperCase() === 'CHEQUE' && Number(s?.amount) > 0)
+              : undefined;
+            const directChq = Array.isArray(data.cheques)
+              ? data.cheques.find((c: any) => Number(c?.amount) > 0)
+              : undefined;
+            const isChequeSettle =
+              Boolean(splitChq || directChq) || String(data.paymentMethod || '').toUpperCase() === 'CHEQUE';
+            const updateSettleMethod = isChequeSettle ? 'CHEQUE' : String(data.paymentMethod || 'CASH').toUpperCase();
+            const updateSettleChequeGroupId = isChequeSettle
+              ? ((splitChq as any)?.chequeGroupId || (directChq as any)?.chequeGroupId || generateChequeGroupId())
+              : undefined;
+            if (splitChq && updateSettleChequeGroupId) {
+              (splitChq as any).chequeGroupId = updateSettleChequeGroupId;
+            }
+            if (directChq && updateSettleChequeGroupId) {
+              (directChq as any).chequeGroupId = updateSettleChequeGroupId;
+            }
+            const rawUpdateChqDate = (splitChq as any)?.date || (splitChq as any)?.chequeDate || directChq?.chequeDate;
+            const parsedUpdateChqDate = rawUpdateChqDate ? new Date(rawUpdateChqDate) : undefined;
+            const updateSettleChequeDate =
+              parsedUpdateChqDate && !isNaN(parsedUpdateChqDate.getTime()) ? parsedUpdateChqDate : undefined;
+            const updateSettleRef = splitChq
+              ? (`Cheque #${splitChq.chequeNumber || ''}${splitChq.bankName ? ` (${splitChq.bankName})` : ''}`.trim() || splitChq.reference || `Settled from POS Invoice #${orderId}`)
+              : directChq
+              ? (`Cheque #${directChq.chequeNumber || ''}${directChq.bankName ? ` (${directChq.bankName})` : ''}`.trim() || `Settled from POS Invoice #${orderId}`)
+              : `Settled from POS Invoice #${orderId}`;
             const unpaidOrders = await tx.order.findMany({
               where: {
                 customerId: custId,
@@ -1899,10 +1939,11 @@ export class OrderService {
                   data: {
                     orderId: prevOrder.id,
                     amount: settleForThis,
-                    method: data.paymentMethod || 'CASH',
-                    reference: `Settled from POS Invoice #${orderId}`,
+                    method: updateSettleMethod,
+                    reference: updateSettleRef,
                     ...(updateSettleChequeGroupId
                       ? {
+                          chequeDate: updateSettleChequeDate,
                           chequeStatus: ChequeStatus.PENDING,
                           chequeGroupId: updateSettleChequeGroupId,
                         }
@@ -2625,10 +2666,11 @@ export class OrderService {
               continue;
             }
 
+            const matYmd = curPay.chequeDate ? toColomboYMD(curPay.chequeDate) : '';
             const refSummary = [
               curPay.chequeNumber ? `Chq #${curPay.chequeNumber}` : curPay.reference,
               curPay.bankName ? `Bank: ${curPay.bankName}` : '',
-              curPay.chequeDate ? `Mat: ${new Date(curPay.chequeDate).toISOString().slice(0, 10)}` : '',
+              matYmd && matYmd !== 'nodate' ? `Mat: ${matYmd}` : '',
             ].filter(Boolean).join(' | ') || (notes?.trim() || 'Balance Settlement');
 
             const payMethodUpper = String(curPay.method || curPay.paymentMethod || 'CASH').toUpperCase();

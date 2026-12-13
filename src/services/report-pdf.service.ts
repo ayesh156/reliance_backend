@@ -334,16 +334,17 @@ function getModuleColumns(module: ReportModule, stageFilter?: string): (ColumnDe
 
     case 'cheques':
       return [
-        { header: 'CHQ #', width: 52, key: 'chequeNumber' },
-        { header: 'BANK', width: 42, key: 'bankName' },
-        { header: 'CHQ DATE', width: 50, key: 'chequeDate' },
-        { header: 'INV #', width: 42, key: 'invoiceNumber', format: (v, row) => v || row?.invoiceNumberText || '-' },
-        { header: 'CUSTOMER', width: 68, key: 'customerName' },
-        { header: 'DESCRIPTION', width: 88.28, key: 'chequeDescription', format: (v, row) => v || row?.description || '-' },
-        { header: 'AMOUNT', width: 56, align: 'right', key: 'amount', format: (v) => formatCurrency(v).replace('Rs. ', ''), sumKey: 'amount' },
+        { header: 'CHQ #', width: 46, key: 'chequeNumber' },
+        { header: 'BANK', width: 38, key: 'bankName' },
+        { header: 'MAT. DATE', width: 46, key: 'chequeDate' },
+        { header: 'RCVD', width: 46, key: 'receivedDateYmd', format: (v, row) => v || fmtColomboDate(row?.receivedDate || row?.createdAt) },
+        { header: 'INV #', width: 38, key: 'invoiceNumber', format: (v, row) => v || row?.invoiceNumberText || '-' },
+        { header: 'CUSTOMER', width: 62, key: 'customerName' },
+        { header: 'DESCRIPTION', width: 80.28, key: 'chequeDescription', format: (v, row) => v || row?.description || '-' },
+        { header: 'AMOUNT', width: 54, align: 'right', key: 'amount', format: (v) => formatCurrency(v).replace('Rs. ', ''), sumKey: 'amount' },
         {
           header: 'STATUS',
-          width: 54,
+          width: 48,
           align: 'center',
           key: 'statusLabel',
           format: (v, row) => {
@@ -359,7 +360,7 @@ function getModuleColumns(module: ReportModule, stageFilter?: string): (ColumnDe
         },
         {
           header: 'ALERT',
-          width: 58,
+          width: 52,
           align: 'center',
           key: 'maturityAlert',
           format: (v, row) => {
