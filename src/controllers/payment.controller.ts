@@ -29,7 +29,7 @@ export class PaymentController {
     try {
       const rawId = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id;
       const paymentId = Number(rawId);
-      const { amount, paymentDate, reference, method, notes, purchaseId, type, chequeDate, chequeStatus, chequeDescription } = req.body;
+      const { amount, paymentDate, reference, method, notes, purchaseId, type, chequeDate, chequeStatus, chequeDescription, targetOrderId } = req.body;
 
       const result = await PaymentService.editPayment(paymentId, {
         amount: amount !== undefined ? Number(amount) : undefined,
@@ -42,6 +42,7 @@ export class PaymentController {
         chequeDate,
         chequeStatus,
         chequeDescription,
+        targetOrderId: targetOrderId !== undefined && targetOrderId !== null && targetOrderId !== '' ? Number(targetOrderId) : undefined,
       });
 
       return sendSuccess(res, result);
@@ -71,7 +72,7 @@ export class PaymentController {
     try {
       const rawId = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id;
       const paymentId = Number(rawId);
-      const { amount, paymentDate, reference, method, notes, chequeDate, chequeStatus, chequeDescription } = req.body;
+      const { amount, paymentDate, reference, method, notes, chequeDate, chequeStatus, chequeDescription, targetOrderId } = req.body;
 
       const result = await PaymentService.editPayment(paymentId, {
         amount: amount !== undefined ? Number(amount) : undefined,
@@ -83,6 +84,7 @@ export class PaymentController {
         chequeDate,
         chequeStatus,
         chequeDescription,
+        targetOrderId: targetOrderId !== undefined && targetOrderId !== null && targetOrderId !== '' ? Number(targetOrderId) : undefined,
       });
 
       return sendSuccess(res, result);

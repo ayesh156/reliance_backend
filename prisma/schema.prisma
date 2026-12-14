@@ -296,6 +296,7 @@ model Order {
   isReturnBill        Boolean       @default(false)
   returnCreditApplied Float         @default(0)
   refundedCashAmount  Float         @default(0)
+  returnTargetOrderId Int?          @map("return_target_order_id")
 
   items             OrderItem[]
   payments          OrderPayment[]

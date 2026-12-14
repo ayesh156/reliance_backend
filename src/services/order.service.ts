@@ -278,6 +278,8 @@ export class OrderService {
     isReturnBill?: boolean;
     returnCreditApplied?: number;
     refundedCashAmount?: number;
+    returnTargetOrderId?: number | null;
+    returnAllocationMode?: 'FIFO' | 'SPECIFIC_INVOICE';
     splitPayments?: Array<{
       id?: string;
       method: string;
@@ -605,6 +607,17 @@ export class OrderService {
           ? (isReturnCashMode ? 'CASH' : (normalizedReturnMethod === 'RETURN_CREDIT' ? 'RETURN_CREDIT' : 'CREDIT'))
           : (data.paymentMethod || 'CASH');
 
+        const rawTargetOrderId =
+          data.returnTargetOrderId !== undefined && data.returnTargetOrderId !== null
+            ? Number(data.returnTargetOrderId)
+            : null;
+        const isSpecificReturnTarget =
+          isReturnCreditMode &&
+          rawTargetOrderId !== null &&
+          !isNaN(rawTargetOrderId) &&
+          rawTargetOrderId > 0 &&
+          data.returnAllocationMode !== 'FIFO';
+
         const rawDiscVal = Number((data as any).discountValue ?? (data as any).discountInput);
         const safeOrderDiscountValue = isNaN(rawDiscVal) ? 0 : Math.max(0, rawDiscVal);
 
@@ -631,6 +644,7 @@ export class OrderService {
             isReturnBill: isReturnBill,
             returnCreditApplied: 0,
             refundedCashAmount: initialRefundedCash,
+            returnTargetOrderId: isSpecificReturnTarget ? rawTargetOrderId : null,
             items: {
               create: rawItems.map((i) => {
                 const rawVarId = Number(i.variantId);
@@ -728,46 +742,104 @@ export class OrderService {
             let remainingCredit = Math.min(absReturnVal, currentOutstandingBalance > 0 ? currentOutstandingBalance : absReturnVal);
             let appliedToInvoices = 0;
 
-            // Fetch previous unpaid or partially paid credit invoices for this customer (oldest first - FIFO)
-            const unpaidOrders = await tx.order.findMany({
-              where: {
-                customerId: custId,
-                id: { not: order.id },
-                status: { not: OrderStatus.CANCELLED },
-              },
-              orderBy: { createdAt: 'asc' },
-            });
+            /**
+             * Apply return credit to a single invoice row and record its RETURN_CREDIT OrderPayment.
+             */
+            const applyReturnCreditToOrder = async (
+              targetOrd: { id: number; invoiceNumber: string | null; totalAmount: number; paidAmount: number; status: OrderStatus },
+              availableCredit: number,
+              isTargeted: boolean
+            ): Promise<number> => {
+              const due = Math.max(0, Math.round((Number(targetOrd.totalAmount) - Number(targetOrd.paidAmount)) * 100) / 100);
+              if (due <= 0 || availableCredit <= 0) return 0;
 
-            for (const prevOrder of unpaidOrders) {
-              if (remainingCredit <= 0) break;
-              const prevDue = Math.max(0, Math.round((Number(prevOrder.totalAmount) - Number(prevOrder.paidAmount)) * 100) / 100);
-              if (prevDue <= 0) continue;
-
-              const creditForThisOrder = Math.min(prevDue, remainingCredit);
-              const newPrevPaid = Math.round((Number(prevOrder.paidAmount) + creditForThisOrder) * 100) / 100;
-              const isPrevFullyPaid = newPrevPaid >= Number(prevOrder.totalAmount);
+              const creditForThisOrder = Math.min(due, availableCredit);
+              const newPaid = Math.round((Number(targetOrd.paidAmount) + creditForThisOrder) * 100) / 100;
+              const isFullyPaid = newPaid >= Number(targetOrd.totalAmount) - 0.01;
 
               await tx.order.update({
-                where: { id: prevOrder.id },
+                where: { id: targetOrd.id },
                 data: {
-                  paidAmount: newPrevPaid,
-                  status: isPrevFullyPaid ? OrderStatus.PAID : prevOrder.status,
+                  paidAmount: newPaid,
+                  status: isFullyPaid ? OrderStatus.PAID : targetOrd.status,
                   updatedAt: new Date(),
                 },
               });
 
               await tx.orderPayment.create({
                 data: {
-                  orderId: prevOrder.id,
+                  orderId: targetOrd.id,
                   amount: creditForThisOrder,
                   method: 'RETURN_CREDIT',
-                  reference: `Return credit applied from Invoice #${order.invoiceNumber || order.id}`,
+                  reference: isTargeted
+                    ? `Return credit applied from Invoice #${order.invoiceNumber || order.id} (Targeted)`
+                    : `Return credit applied from Invoice #${order.invoiceNumber || order.id}`,
                   createdAt: new Date(),
                 },
               });
 
-              remainingCredit = Math.round((remainingCredit - creditForThisOrder) * 100) / 100;
-              appliedToInvoices = Math.round((appliedToInvoices + creditForThisOrder) * 100) / 100;
+              return creditForThisOrder;
+            };
+
+            // Case B: Specific Target Invoice mode — apply credit to the chosen invoice first, then cascade any overflow FIFO
+            if (isSpecificReturnTarget && rawTargetOrderId) {
+              const targetOrder = await tx.order.findUnique({
+                where: { id: rawTargetOrderId },
+              });
+              if (!targetOrder) {
+                throw new HttpException(404, `Target invoice #${rawTargetOrderId} not found`);
+              }
+              if (targetOrder.customerId !== custId) {
+                throw new HttpException(
+                  400,
+                  `Target invoice #${targetOrder.invoiceNumber || targetOrder.id} does not belong to this customer`
+                );
+              }
+              if (targetOrder.status === OrderStatus.CANCELLED) {
+                throw new HttpException(
+                  400,
+                  `Target invoice #${targetOrder.invoiceNumber || targetOrder.id} is cancelled`
+                );
+              }
+              if (targetOrder.isReturnBill || Number(targetOrder.totalAmount) < 0) {
+                throw new HttpException(400, 'Cannot apply return credit to another Return Bill');
+              }
+              const targetDue = Math.max(
+                0,
+                Math.round((Number(targetOrder.totalAmount) - Number(targetOrder.paidAmount)) * 100) / 100
+              );
+              if (targetDue <= 0.01) {
+                throw new HttpException(
+                  400,
+                  `Target invoice #${targetOrder.invoiceNumber || targetOrder.id} has no remaining unpaid due`
+                );
+              }
+
+              const appliedToTarget = await applyReturnCreditToOrder(targetOrder, remainingCredit, true);
+              remainingCredit = Math.round((remainingCredit - appliedToTarget) * 100) / 100;
+              appliedToInvoices = Math.round((appliedToInvoices + appliedToTarget) * 100) / 100;
+            }
+
+            // Case A (Auto FIFO) & Safe Overflow Cascade: apply any remaining credit oldest-due-first
+            if (remainingCredit > 0) {
+              const unpaidOrders = await tx.order.findMany({
+                where: {
+                  customerId: custId,
+                  id: { notIn: isSpecificReturnTarget && rawTargetOrderId ? [order.id, rawTargetOrderId] : [order.id] },
+                  status: { not: OrderStatus.CANCELLED },
+                  isReturnBill: false,
+                },
+                orderBy: { createdAt: 'asc' },
+              });
+
+              for (const prevOrder of unpaidOrders) {
+                if (remainingCredit <= 0) break;
+                const applied = await applyReturnCreditToOrder(prevOrder, remainingCredit, false);
+                if (applied > 0) {
+                  remainingCredit = Math.round((remainingCredit - applied) * 100) / 100;
+                  appliedToInvoices = Math.round((appliedToInvoices + applied) * 100) / 100;
+                }
+              }
             }
 
             // Decrement customer's overall credit/due balance by exact credit applied (zero drift)
@@ -2146,6 +2218,9 @@ export class OrderService {
           notes: finalOrderNotes,
           refundedCashAmount: refundedCash,
           returnCreditApplied: newReturnCreditApplied,
+          returnTargetOrderId: (data as any).returnTargetOrderId !== undefined
+            ? ((data as any).returnTargetOrderId ? Number((data as any).returnTargetOrderId) : null)
+            : (existing as any).returnTargetOrderId ?? null,
           isReturnBill: isReturnBill,
           status: isReturnBill ? OrderStatus.PAID : (newPaid >= newTotal ? OrderStatus.PAID : OrderStatus.PROCESSING),
           items: {

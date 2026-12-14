@@ -54,6 +54,9 @@ export const createPosOrderSchema = z.object({
   previousDue: z.coerce.number().optional(),
   source: z.string().optional(),
   notes: z.union([z.string(), z.record(z.string(), z.any())]).optional().nullable(),
+  isReturnBill: z.coerce.boolean().optional(),
+  returnTargetOrderId: z.coerce.number().int().positive().nullable().optional(),
+  returnAllocationMode: z.enum(['FIFO', 'SPECIFIC_INVOICE']).optional(),
   splitPayments: z.array(splitPaymentItemSchema).optional(),
   cheques: z.array(chequeItemSchema).optional(),
 });

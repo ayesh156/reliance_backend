@@ -22,6 +22,7 @@ export interface EditPaymentDTO {
   chequeDate?: string | Date;
   chequeStatus?: ChequeStatus | string;
   chequeDescription?: string;
+  targetOrderId?: number;
 }
 
 export class PaymentService {
@@ -279,6 +280,17 @@ export class PaymentService {
       });
 
       if (orderPayment) {
+        const sourceOrderId = orderPayment.orderId;
+        const requestedTargetOrderId =
+          data.targetOrderId !== undefined && data.targetOrderId !== null
+            ? Number(data.targetOrderId)
+            : undefined;
+        const isReassigning =
+          requestedTargetOrderId !== undefined &&
+          !isNaN(requestedTargetOrderId) &&
+          requestedTargetOrderId > 0 &&
+          requestedTargetOrderId !== sourceOrderId;
+
         const oldAmount = Number(orderPayment.amount) || 0;
         const newAmount = data.amount !== undefined ? Math.round(Number(data.amount) * 100) / 100 : oldAmount;
         if (isNaN(newAmount) || newAmount <= 0) {
@@ -288,28 +300,90 @@ export class PaymentService {
         const delta = Math.round((newAmount - oldAmount) * 100) / 100;
         const currentPaid = Number(orderPayment.order.paidAmount) || 0;
         const orderTotal = Number(orderPayment.order.totalAmount) || 0;
-        const newPaidAmount = Math.round((currentPaid + delta) * 100) / 100;
+        const newPaidAmount = isReassigning
+          ? Math.max(0, Math.round((currentPaid - oldAmount) * 100) / 100)
+          : Math.round((currentPaid + delta) * 100) / 100;
 
-        if (newPaidAmount < 0) {
-          throw new HttpException(400, 'Edited amount results in negative paid total for this invoice.');
-        }
+        let targetOrderForReassign: any = null;
+        let targetOrderNewPaid = 0;
 
-        if (newPaidAmount > orderTotal) {
-          throw new HttpException(
-            400,
-            `Total paid amount (Rs. ${newPaidAmount.toFixed(2)}) cannot exceed the invoice total of Rs. ${orderTotal.toFixed(2)}.`
+        if (isReassigning && requestedTargetOrderId) {
+          if (String(orderPayment.chequeStatus || '').toUpperCase() === 'BOUNCED') {
+            throw new HttpException(400, 'Cannot reassign a bounced cheque payment.');
+          }
+          targetOrderForReassign = await tx.order.findUnique({
+            where: { id: requestedTargetOrderId },
+          });
+          if (!targetOrderForReassign) {
+            throw new HttpException(404, `Target invoice #${requestedTargetOrderId} not found.`);
+          }
+          if (targetOrderForReassign.customerId !== orderPayment.order.customerId) {
+            throw new HttpException(
+              400,
+              `Selected invoice #${targetOrderForReassign.invoiceNumber || targetOrderForReassign.id} does not belong to this customer.`
+            );
+          }
+          if (targetOrderForReassign.status === OrderStatus.CANCELLED) {
+            throw new HttpException(
+              400,
+              `Selected invoice #${targetOrderForReassign.invoiceNumber || targetOrderForReassign.id} is cancelled.`
+            );
+          }
+          if (targetOrderForReassign.isReturnBill || Number(targetOrderForReassign.totalAmount) < 0) {
+            throw new HttpException(400, 'Cannot reassign payment onto a Return Bill.');
+          }
+
+          const targetDue = Math.max(
+            0,
+            Math.round((Number(targetOrderForReassign.totalAmount) - Number(targetOrderForReassign.paidAmount)) * 100) / 100
           );
+          if (newAmount > targetDue + 0.01) {
+            throw new HttpException(
+              400,
+              `Selected invoice #${targetOrderForReassign.invoiceNumber || targetOrderForReassign.id} only has Rs. ${targetDue.toFixed(2)} remaining due.`
+            );
+          }
+          targetOrderNewPaid = Math.round((Number(targetOrderForReassign.paidAmount) + newAmount) * 100) / 100;
+        } else {
+          if (newPaidAmount < 0) {
+            throw new HttpException(400, 'Edited amount results in negative paid total for this invoice.');
+          }
+
+          if (newPaidAmount > orderTotal) {
+            throw new HttpException(
+              400,
+              `Total paid amount (Rs. ${newPaidAmount.toFixed(2)}) cannot exceed the invoice total of Rs. ${orderTotal.toFixed(2)}.`
+            );
+          }
         }
 
-        const isFullyPaid = newPaidAmount >= orderTotal;
+        const isFullyPaid = newPaidAmount >= orderTotal - 0.01;
         const resolvedDate = data.paymentDate && !isNaN(new Date(data.paymentDate).getTime())
           ? new Date(data.paymentDate)
           : orderPayment.createdAt;
 
-        // 1. Update Order paidAmount and status if delta exists
-        if (delta !== 0) {
+        // 1. Update Order paidAmount and status on source (and target when reassigning)
+        if (isReassigning && targetOrderForReassign) {
           await tx.order.update({
-            where: { id: orderPayment.orderId },
+            where: { id: sourceOrderId },
+            data: {
+              paidAmount: newPaidAmount,
+              status: newPaidAmount >= orderTotal - 0.01 ? OrderStatus.PAID : OrderStatus.PROCESSING,
+              updatedAt: new Date(),
+            },
+          });
+          const isTargetFullyPaid = targetOrderNewPaid >= Number(targetOrderForReassign.totalAmount) - 0.01;
+          await tx.order.update({
+            where: { id: targetOrderForReassign.id },
+            data: {
+              paidAmount: targetOrderNewPaid,
+              status: isTargetFullyPaid ? OrderStatus.PAID : OrderStatus.PROCESSING,
+              updatedAt: new Date(),
+            },
+          });
+        } else if (delta !== 0) {
+          await tx.order.update({
+            where: { id: sourceOrderId },
             data: {
               paidAmount: newPaidAmount,
               status: isFullyPaid ? OrderStatus.PAID : OrderStatus.PROCESSING,
@@ -360,14 +434,21 @@ export class PaymentService {
           }
         }
 
-        // 4. Update OrderPayment record
-        const formattedRef = data.reference !== undefined
+        // 4. Update OrderPayment record (including target order reassignment when requested)
+        let formattedRef = data.reference !== undefined
           ? (data.reference.trim() ? `${data.reference.trim()}` : null)
           : orderPayment.reference;
+
+        if (isReassigning && targetOrderForReassign && data.reference === undefined) {
+          const sourceLabel = orderPayment.order.invoiceNumber || `INV${sourceOrderId}`;
+          const baseRef = (formattedRef || 'Return credit applied').replace(/\s*\(Reassigned from [^)]+\)/gi, '').trim();
+          formattedRef = `${baseRef} (Reassigned from #${sourceLabel})`;
+        }
 
         const updatedPayment = await tx.orderPayment.update({
           where: { id: paymentId },
           data: {
+            ...(isReassigning && targetOrderForReassign ? { orderId: targetOrderForReassign.id } : {}),
             amount: newAmount,
             method: data.method || orderPayment.method,
             reference: formattedRef,
@@ -380,10 +461,43 @@ export class PaymentService {
           },
         });
 
+        // If reassigning a RETURN_CREDIT payment, sync returnTargetOrderId on the originating Return Bill for audit consistency
+        if (
+          isReassigning &&
+          targetOrderForReassign &&
+          String(orderPayment.method || '').toUpperCase() === 'RETURN_CREDIT' &&
+          orderPayment.order.customerId
+        ) {
+          const refMatch = String(orderPayment.reference || '').match(/Invoice\s*#([A-Za-z0-9-]+)/i);
+          if (refMatch && refMatch[1]) {
+            const token = refMatch[1];
+            const numericToken = Number(token.replace(/^INV/i, ''));
+            const returnBill = await tx.order.findFirst({
+              where: {
+                customerId: orderPayment.order.customerId,
+                isReturnBill: true,
+                OR: [
+                  { invoiceNumber: token },
+                  ...(!isNaN(numericToken) && numericToken > 0 ? [{ id: numericToken }] : []),
+                ],
+              },
+            });
+            if (returnBill) {
+              await tx.order.update({
+                where: { id: returnBill.id },
+                data: { returnTargetOrderId: targetOrderForReassign.id },
+              });
+            }
+          }
+        }
+
         // 4b. If this is a CHEQUE payment, propagate shared metadata (chequeDate, createdAt/paymentDate,
         //     chequeStatus, reference, chequeDescription) across all sibling rows in the same physical cheque group
         //     so multi-invoice allocations stay 100% synchronized.
-        const touchedOrderIds = new Set<number>([orderPayment.orderId]);
+        const touchedOrderIds = new Set<number>([sourceOrderId]);
+        if (isReassigning && targetOrderForReassign) {
+          touchedOrderIds.add(targetOrderForReassign.id);
+        }
         if (targetMethod === 'CHEQUE') {
           const siblings = await this.resolveSiblingChequePayments(tx, orderPayment);
           const siblingIdsToSync = siblings.filter((s: any) => s.id !== paymentId).map((s: any) => s.id);
@@ -421,14 +535,19 @@ export class PaymentService {
           const prevOrderPaid = Number(freshOrder.paidAmount) || 0;
           const reconciled = computeReconciledOrderAmounts({
             totalAmount: freshOrder.totalAmount,
-            paidAmount: oid === orderPayment.orderId ? Math.max(0, newPaidAmount) : prevOrderPaid,
+            paidAmount:
+              oid === sourceOrderId
+                ? Math.max(0, newPaidAmount)
+                : isReassigning && targetOrderForReassign && oid === targetOrderForReassign.id
+                  ? Math.max(0, targetOrderNewPaid)
+                  : prevOrderPaid,
             subtotal: freshOrder.subtotal,
             discount: freshOrder.discount,
             isReturnBill: freshOrder.isReturnBill,
             notes: freshOrder.notes,
             payments: freshOrder.payments,
           });
-          if (oid === orderPayment.orderId) {
+          if (oid === (isReassigning && targetOrderForReassign ? targetOrderForReassign.id : sourceOrderId)) {
             finalPaidAmount = reconciled.effectivePaid;
           }
           const targetStatus =
@@ -440,8 +559,14 @@ export class PaymentService {
             freshOrder.status !== targetStatus
           ) {
             // Track any additional paid-amount change beyond the primary delta already applied
-            if (oid !== orderPayment.orderId || resolvedChequeStatus !== undefined) {
-              const extraDelta = Math.round((reconciled.effectivePaid - (oid === orderPayment.orderId ? newPaidAmount : prevOrderPaid)) * 100) / 100;
+            const baselinePaid =
+              oid === sourceOrderId
+                ? newPaidAmount
+                : isReassigning && targetOrderForReassign && oid === targetOrderForReassign.id
+                  ? targetOrderNewPaid
+                  : prevOrderPaid;
+            if (oid !== sourceOrderId || resolvedChequeStatus !== undefined) {
+              const extraDelta = Math.round((reconciled.effectivePaid - baselinePaid) * 100) / 100;
               customerBalanceDelta = Math.round((customerBalanceDelta + extraDelta) * 100) / 100;
             }
             await tx.order.update({
@@ -470,12 +595,16 @@ export class PaymentService {
         return {
           success: true,
           type: 'customer',
-          message: `Payment updated successfully.`,
+          message: isReassigning && targetOrderForReassign
+            ? `Payment reassigned from #${orderPayment.order.invoiceNumber || `INV${sourceOrderId}`} to #${targetOrderForReassign.invoiceNumber || `INV${targetOrderForReassign.id}`}.`
+            : `Payment updated successfully.`,
           updatedPayment,
           delta,
           newPaidAmount: finalPaidAmount,
           customerId: orderPayment.order.customerId,
-          orderId: orderPayment.orderId,
+          orderId: isReassigning && targetOrderForReassign ? targetOrderForReassign.id : sourceOrderId,
+          sourceOrderId,
+          targetOrderId: isReassigning && targetOrderForReassign ? targetOrderForReassign.id : undefined,
         };
       }
 
