@@ -13,7 +13,7 @@ import {
   parseSizeBreakdownJson,
   serializeSizeBreakdownJson,
   sumSizeStocks,
-  applySizeStockDeduction,
+  deductHybridSizeStock,
   applySizeStockRestoration,
   type SizeBreakdownMap,
 } from '../utils/sizeMatrix.ts';
@@ -126,18 +126,17 @@ async function deductVariantStockTx(
   const sizeEntries = parseSizeStockJson(variant.sizeStockJson);
   if (sizeEntries.length > 0) {
     const breakdownMap = parseSizeBreakdownJson(sizeBreakdownRaw);
-    let updatedEntries;
+    let result;
     try {
-      updatedEntries = applySizeStockDeduction(sizeEntries, qty, breakdownMap);
+      result = deductHybridSizeStock(variant.stock, sizeEntries, breakdownMap, qty);
     } catch (err: any) {
       throw new HttpException(400, err?.message || `Insufficient size stock for "${variant.product?.name || 'Product'}"`);
     }
-    const newTotal = sumSizeStocks(updatedEntries);
     await tx.productVariant.update({
       where: { id: variant.id },
       data: {
-        stock: newTotal,
-        sizeStockJson: serializeSizeStockJson(updatedEntries),
+        stock: result.newTotalStock,
+        sizeStockJson: serializeSizeStockJson(result.updatedEntries),
       },
     });
     return;
@@ -173,15 +172,26 @@ async function restoreVariantStockTx(
   if (!variant) return;
 
   const sizeEntries = parseSizeStockJson(variant.sizeStockJson);
+  const existingTotalStock = Math.max(0, Number(variant.stock || 0));
+  const restoreQty = Math.max(0, Math.floor(Number(qty) || 0));
   if (sizeEntries.length > 0) {
     const breakdownMap = parseSizeBreakdownJson(sizeBreakdownRaw);
-    const updatedEntries = applySizeStockRestoration(sizeEntries, qty, breakdownMap);
+    const hasBreakdown = Object.keys(breakdownMap).length > 0;
+    if (hasBreakdown) {
+      const updatedEntries = applySizeStockRestoration(sizeEntries, restoreQty, breakdownMap);
+      await tx.productVariant.update({
+        where: { id: variantId },
+        data: {
+          stock: existingTotalStock + restoreQty,
+          sizeStockJson: serializeSizeStockJson(updatedEntries),
+        },
+      });
+      return;
+    }
+    // Unsized restore: increment total stock cleanly without disturbing sizeStockJson
     await tx.productVariant.update({
       where: { id: variantId },
-      data: {
-        stock: sumSizeStocks(updatedEntries),
-        sizeStockJson: serializeSizeStockJson(updatedEntries),
-      },
+      data: { stock: { increment: restoreQty } },
     });
     return;
   }
@@ -209,6 +219,8 @@ async function decrementRestockedVariantStockTx(
   if (!variant) return;
 
   const sizeEntries = parseSizeStockJson(variant.sizeStockJson);
+  const existingTotalStock = Math.max(0, Number(variant.stock || 0));
+  const revertQty = Math.max(0, Math.floor(Number(qty) || 0));
   if (sizeEntries.length > 0) {
     const breakdownMap = parseSizeBreakdownJson(sizeBreakdownRaw);
     const next = sizeEntries.map((e) => ({ ...e }));
@@ -221,7 +233,8 @@ async function decrementRestockedVariantStockTx(
         }
       }
     } else {
-      let rem = Math.max(0, qty);
+      const unsized = Math.max(0, existingTotalStock - sumSizeStocks(next));
+      let rem = Math.max(0, revertQty - unsized);
       for (const entry of next) {
         if (rem <= 0) break;
         const take = Math.min(entry.stock, rem);
@@ -232,7 +245,7 @@ async function decrementRestockedVariantStockTx(
     await tx.productVariant.update({
       where: { id: variantId },
       data: {
-        stock: sumSizeStocks(next),
+        stock: Math.max(0, existingTotalStock - revertQty),
         sizeStockJson: serializeSizeStockJson(next),
       },
     });

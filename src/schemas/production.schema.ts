@@ -9,8 +9,11 @@ export const targetProductItemSchema = z.object({
   productName: z.string().optional(),
   variantName: z.string().optional(),
   cutQty: z.coerce.number().int().min(0).optional().default(0),
+  plannedQty: z.coerce.number().int().min(0).optional().default(0),
   targetQuantity: z.coerce.number().int().min(0).optional().default(0),
   completedQty: z.coerce.number().int().min(0).optional().default(0),
+  sizeBreakdown: z.record(z.string(), z.coerce.number().int().min(0)).optional().nullable(),
+  syncedSizeBreakdown: z.record(z.string(), z.coerce.number().int().min(0)).optional().nullable(),
 });
 
 /**

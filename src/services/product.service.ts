@@ -46,6 +46,7 @@ interface VariantInput {
   wholesalePrice: number;
   comparePrice?: number;
   stock?: number;
+  unsizedStock?: number;
   sizeStockJson?: string | null;
   sizeStep?: number;
   imageUrl?: string;
@@ -222,7 +223,13 @@ export class ProductService {
             const parsedSizeEntries = parseSizeStockJson(rawSizeJson);
             const normalizedSizeStockJson = serializeSizeStockJson(parsedSizeEntries);
             const sizeStep = Number.isFinite(Number(v.sizeStep)) && Number(v.sizeStep) >= 1 ? Math.floor(Number(v.sizeStep)) : 2;
-            const stock = parsedSizeEntries.length > 0 ? sumSizeStocks(parsedSizeEntries) : sanitizeSafeStock(v.stock);
+            const sizeSum = sumSizeStocks(parsedSizeEntries);
+            const incomingStock = sanitizeSafeStock(v.stock);
+            const hasExplicitUnsized = v.unsizedStock !== undefined && v.unsizedStock !== null && !isNaN(Number(v.unsizedStock));
+            const resolvedUnsized = hasExplicitUnsized
+              ? Math.max(0, Math.floor(Number(v.unsizedStock)))
+              : (parsedSizeEntries.length > 0 && incomingStock > sizeSum ? incomingStock - sizeSum : 0);
+            const stock = parsedSizeEntries.length > 0 ? sizeSum + resolvedUnsized : incomingStock;
 
             return {
               size: sanitizeMultiValue(v.size),
@@ -454,7 +461,13 @@ export class ProductService {
           const parsedSizeEntries = parseSizeStockJson(rawSizeJson);
           const normalizedSizeStockJson = serializeSizeStockJson(parsedSizeEntries);
           const sizeStep = Number.isFinite(Number(v.sizeStep)) && Number(v.sizeStep) >= 1 ? Math.floor(Number(v.sizeStep)) : 2;
-          const computedStock = parsedSizeEntries.length > 0 ? sumSizeStocks(parsedSizeEntries) : sanitizeSafeStock(v.stock);
+          const sizeSum = sumSizeStocks(parsedSizeEntries);
+          const incomingStock = sanitizeSafeStock(v.stock);
+          const hasExplicitUnsized = v.unsizedStock !== undefined && v.unsizedStock !== null && !isNaN(Number(v.unsizedStock));
+          const resolvedUnsized = hasExplicitUnsized
+            ? Math.max(0, Math.floor(Number(v.unsizedStock)))
+            : (parsedSizeEntries.length > 0 && incomingStock > sizeSum ? incomingStock - sizeSum : 0);
+          const computedStock = parsedSizeEntries.length > 0 ? sizeSum + resolvedUnsized : incomingStock;
 
           const variantData = {
             size: sanitizeMultiValue(v.size),

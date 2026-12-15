@@ -2,19 +2,26 @@ import { prisma } from '../lib/prisma.ts';
 import { HttpException } from '../middleware/error.middleware.ts';
 import { MaterialMovementType } from '@prisma/client';
 import { round2, formatQty2 } from '../utils/validators.ts';
+import { broadcastLiveEvent } from '../gateways/sse.gateway.ts';
 import {
   parseSizeStockJson,
   serializeSizeStockJson,
   parseSizeBreakdownJson,
   sumSizeStocks,
-  applySizeStockRestoration,
+  sumSizeBreakdown,
+  mergeIncomingSizeStock,
   sortSizeLabels,
+  computeRemainingSizeBreakdown,
+  distributeProportionalSizes,
+  formatSizeBreakdownCompact,
   type SizeBreakdownMap,
 } from '../utils/sizeMatrix.ts';
 
 /**
- * Atomically increments ProductVariant stock (and per-size `sizeStockJson` when configured
- * or when a per-size breakdown is supplied) inside a Prisma transaction.
+ * Atomically increments ProductVariant stock (and per-size `sizeStockJson` when a per-size
+ * breakdown is supplied) inside a Prisma transaction.
+ * NEVER auto-distributes existing unsized bulk stock into fake per-size numbers:
+ * `unsizedStock = variant.stock - sumSizeStocks(sizeStockJson)` remains intact.
  */
 async function incrementVariantStockFromProductionTx(
   tx: any,
@@ -24,53 +31,50 @@ async function incrementVariantStockFromProductionTx(
 ) {
   const variant = await tx.productVariant.findUnique({
     where: { id: variantId },
-    select: { id: true, stock: true, sizeStockJson: true },
+    select: {
+      id: true,
+      size: true,
+      sizeStep: true,
+      stock: true,
+      sizeStockJson: true,
+    },
   });
   if (!variant) return;
 
   const sizeEntries = parseSizeStockJson(variant.sizeStockJson);
   const breakdownMap = parseSizeBreakdownJson(sizeBreakdownRaw);
   const hasBreakdown = Object.keys(breakdownMap).length > 0;
+  const existingTotalStock = Math.max(0, Number(variant.stock || 0));
+  const incomingQty = Math.max(0, Math.floor(Number(qty) || 0));
 
-  if (sizeEntries.length > 0) {
-    const updated = applySizeStockRestoration(sizeEntries, qty, hasBreakdown ? breakdownMap : null);
+  if (hasBreakdown) {
+    // Merge ONLY incoming per-size quantities; never fabricate sizes from existing unsized stock
+    const updated = mergeIncomingSizeStock(
+      sizeEntries,
+      breakdownMap,
+      variant.size,
+      variant.sizeStep ?? 2
+    );
     await tx.productVariant.update({
       where: { id: variantId },
       data: {
-        stock: sumSizeStocks(updated),
+        stock: existingTotalStock + incomingQty,
         sizeStockJson: serializeSizeStockJson(updated),
       },
     });
     return;
   }
 
-  if (hasBreakdown && variant.stock === 0) {
-    const initialEntries = sortSizeLabels(Object.keys(breakdownMap)).map((sz) => ({
-      size: sz,
-      stock: breakdownMap[sz] || 0,
-      wholesalePrice: null,
-      retailPrice: null,
-      costPrice: null,
-    }));
-    await tx.productVariant.update({
-      where: { id: variantId },
-      data: {
-        stock: sumSizeStocks(initialEntries),
-        sizeStockJson: serializeSizeStockJson(initialEntries),
-      },
-    });
-    return;
-  }
-
+  // Legacy total-only sync: increment total stock cleanly without disturbing sizeStockJson
   await tx.productVariant.update({
     where: { id: variantId },
-    data: { stock: { increment: qty } },
+    data: { stock: { increment: incomingQty } },
   });
 }
 
 /**
  * Atomically decrements ProductVariant stock (and per-size `sizeStockJson` when configured)
- * during production cancellation/rollback, clamping per-size stock at 0.
+ * during production cancellation/rollback, clamping per-size stock at 0 and preserving unsizedStock.
  */
 async function decrementVariantStockFromProductionTx(
   tx: any,
@@ -84,7 +88,10 @@ async function decrementVariantStockFromProductionTx(
   });
   if (!variant) return;
 
+  const existingTotalStock = Math.max(0, Number(variant.stock || 0));
+  const revertQty = Math.max(0, Math.floor(Number(qty) || 0));
   const sizeEntries = parseSizeStockJson(variant.sizeStockJson);
+
   if (sizeEntries.length > 0) {
     const breakdownMap = parseSizeBreakdownJson(sizeBreakdownRaw);
     const next = sizeEntries.map((e) => ({ ...e }));
@@ -95,7 +102,9 @@ async function decrementVariantStockFromProductionTx(
         if (entry) entry.stock = Math.max(0, entry.stock - (breakdownMap[sz] || 0));
       }
     } else {
-      let rem = Math.max(0, qty);
+      // Unsized revert: only touch size entries if revertQty exceeds unsizedStock
+      const unsized = Math.max(0, existingTotalStock - sumSizeStocks(next));
+      let rem = Math.max(0, revertQty - unsized);
       for (const entry of next) {
         if (rem <= 0) break;
         const take = Math.min(entry.stock, rem);
@@ -106,7 +115,7 @@ async function decrementVariantStockFromProductionTx(
     await tx.productVariant.update({
       where: { id: variantId },
       data: {
-        stock: sumSizeStocks(next),
+        stock: Math.max(0, existingTotalStock - revertQty),
         sizeStockJson: serializeSizeStockJson(next),
       },
     });
@@ -115,7 +124,7 @@ async function decrementVariantStockFromProductionTx(
 
   await tx.productVariant.update({
     where: { id: variantId },
-    data: { stock: Math.max(0, variant.stock - qty) },
+    data: { stock: Math.max(0, existingTotalStock - revertQty) },
   });
 }
 
@@ -135,6 +144,123 @@ export interface TargetProductMapping {
   washedQty?: number;
   isSynced?: boolean;
   sizeBreakdown?: SizeBreakdownMap | null;
+  syncedSizeBreakdown?: SizeBreakdownMap | null;
+}
+
+/**
+ * Merges newly synced per-size quantities into an existing `syncedSizeBreakdown` map.
+ */
+function mergeSyncedSizeBreakdown(
+  existing?: SizeBreakdownMap | null,
+  added?: SizeBreakdownMap | null
+): SizeBreakdownMap {
+  const base = parseSizeBreakdownJson(existing);
+  const inc = parseSizeBreakdownJson(added);
+  const out: SizeBreakdownMap = { ...base };
+  for (const [sz, qty] of Object.entries(inc)) {
+    out[sz] = (out[sz] || 0) + qty;
+  }
+  return out;
+}
+
+/**
+ * Subtracts reverted per-size quantities from `syncedSizeBreakdown` (clamped >= 0).
+ */
+function subtractSyncedSizeBreakdown(
+  existing?: SizeBreakdownMap | null,
+  removed?: SizeBreakdownMap | null
+): SizeBreakdownMap {
+  const base = parseSizeBreakdownJson(existing);
+  const dec = parseSizeBreakdownJson(removed);
+  const out: SizeBreakdownMap = {};
+  for (const [sz, qty] of Object.entries(base)) {
+    const next = Math.max(0, qty - (dec[sz] || 0));
+    if (next > 0) out[sz] = next;
+  }
+  return out;
+}
+
+/**
+ * Appends a human-readable & machine-parseable `[Sizes: 28:40, 30:60]` tag to audit log notes.
+ */
+function appendSizeBreakdownTagToNotes(notes: string, breakdown?: SizeBreakdownMap | null): string {
+  const formatted = formatSizeBreakdownCompact(breakdown);
+  if (!formatted) return notes;
+  return `${notes} [Sizes: ${formatted}]`;
+}
+
+/**
+ * Extracts a `SizeBreakdownMap` from `[Sizes: 28:40, 30:60]` inside `BatchActivityLog.notes`.
+ */
+function extractSizeBreakdownFromNotes(notes?: string | null): SizeBreakdownMap {
+  if (!notes || typeof notes !== 'string') return {};
+  const match = notes.match(/\[Sizes:\s*([^\]]+)\]/i);
+  if (!match) return {};
+  const out: SizeBreakdownMap = {};
+  const parts = match[1].split(',');
+  for (const part of parts) {
+    const colonIdx = part.lastIndexOf(':');
+    if (colonIdx <= 0) continue;
+    const sz = part.slice(0, colonIdx).trim();
+    const qty = Math.floor(Number(part.slice(colonIdx + 1).trim()) || 0);
+    if (sz && qty > 0) {
+      out[sz] = (out[sz] || 0) + qty;
+    }
+  }
+  return out;
+}
+
+/**
+ * Resolves the effective per-size breakdown for a stock sync operation.
+ * Validates explicit breakdowns against `qty`; falls back to remaining unsynced cut sizes
+ * (exact or proportionally distributed via largest-remainder rounding).
+ */
+function resolveSyncSizeBreakdown(
+  explicitBreakdownRaw: SizeBreakdownMap | string | null | undefined,
+  tp: TargetProductMapping | undefined,
+  qty: number
+): SizeBreakdownMap {
+  const explicit = parseSizeBreakdownJson(explicitBreakdownRaw);
+  if (Object.keys(explicit).length > 0) {
+    const sum = sumSizeBreakdown(explicit);
+    if (sum !== qty) {
+      throw new HttpException(
+        400,
+        `Size breakdown total (${sum} Pcs) does not match synced quantity (${qty} Pcs)`
+      );
+    }
+    return explicit;
+  }
+
+  const cutBd = parseSizeBreakdownJson(tp?.sizeBreakdown);
+  if (Object.keys(cutBd).length === 0) return {};
+
+  const remaining = computeRemainingSizeBreakdown(cutBd, tp?.syncedSizeBreakdown);
+  const remSum = sumSizeBreakdown(remaining);
+  if (remSum === 0) return {};
+  if (remSum === qty) return remaining;
+  return distributeProportionalSizes(remaining, qty);
+}
+
+/**
+ * Non-blocking SSE broadcast helper for production & product inventory updates.
+ */
+function emitProductionAndStockEvents(order: any, stockChanged = false): void {
+  try {
+    broadcastLiveEvent('production_updated', {
+      id: order?.id,
+      productionNo: order?.productionNo,
+      status: order?.status,
+    });
+    if (stockChanged && order) {
+      broadcastLiveEvent('product_updated', {
+        productId: order.productId,
+        variantId: order.variantId,
+      });
+    }
+  } catch (err) {
+    console.error('[SSE Broadcast] Production event error:', err);
+  }
 }
 
 export function serializeTargetProducts(data: any): string | null {
@@ -515,14 +641,19 @@ export class ProductionService {
           : 0;
         if (prodId > 0) {
           const parsedBd = parseSizeBreakdownJson(tp.sizeBreakdown);
+          const hasBd = Object.keys(parsedBd).length > 0;
+          const syncedBd = parseSizeBreakdownJson(tp.syncedSizeBreakdown);
+          const rawCut = tp.cutQty !== undefined && tp.cutQty !== '' ? Math.max(0, Number(tp.cutQty) || 0) : pQty;
+          const finalQty = hasBd ? sumSizeBreakdown(parsedBd) : rawCut;
           rawTargetProducts.push({
             productId: prodId,
             variantId: tp.variantId ? Number(tp.variantId) : null,
             productName: tp.productName,
             sku: tp.sku,
             barcode: tp.barcode,
-            plannedQty: pQty,
-            ...(Object.keys(parsedBd).length > 0 ? { sizeBreakdown: parsedBd } : {}),
+            plannedQty: finalQty,
+            cutQty: finalQty,
+            ...(hasBd ? { sizeBreakdown: parsedBd, syncedSizeBreakdown: syncedBd } : {}),
           });
         }
       });
@@ -567,7 +698,10 @@ export class ProductionService {
       const matchedVariant = tp.variantId
         ? prod?.variants.find((v) => v.id === tp.variantId)
         : prod?.variants?.[0];
-      const cutQty = Number((tp as any).cutQty !== undefined && (tp as any).cutQty !== '' ? (tp as any).cutQty : (tp.plannedQty || 0));
+      const hasBd = tp.sizeBreakdown && Object.keys(tp.sizeBreakdown).length > 0;
+      const cutQty = hasBd
+        ? sumSizeBreakdown(tp.sizeBreakdown)
+        : Number((tp as any).cutQty !== undefined && (tp as any).cutQty !== '' ? (tp as any).cutQty : (tp.plannedQty || 0));
       return {
         productId: tp.productId,
         variantId: matchedVariant?.id || tp.variantId || null,
@@ -577,6 +711,7 @@ export class ProductionService {
         plannedQty: cutQty || tp.plannedQty,
         cutQty,
         sewnQty: Number((tp as any).sewnQty || 0),
+        ...(hasBd ? { sizeBreakdown: tp.sizeBreakdown, syncedSizeBreakdown: tp.syncedSizeBreakdown || {} } : {}),
       };
     });
 
@@ -1297,14 +1432,19 @@ export class ProductionService {
           : 0;
         if (prodId > 0) {
           const parsedBd = parseSizeBreakdownJson(tp.sizeBreakdown);
+          const hasBd = Object.keys(parsedBd).length > 0;
+          const syncedBd = parseSizeBreakdownJson(tp.syncedSizeBreakdown);
+          const rawCut = tp.cutQty !== undefined && tp.cutQty !== '' ? Math.max(0, Number(tp.cutQty) || 0) : pQty;
+          const finalQty = hasBd ? sumSizeBreakdown(parsedBd) : rawCut;
           rawTargetProducts.push({
             productId: prodId,
             variantId: tp.variantId ? Number(tp.variantId) : null,
             productName: tp.productName,
             sku: tp.sku,
             barcode: tp.barcode,
-            plannedQty: pQty,
-            ...(Object.keys(parsedBd).length > 0 ? { sizeBreakdown: parsedBd } : {}),
+            plannedQty: finalQty,
+            cutQty: finalQty,
+            ...(hasBd ? { sizeBreakdown: parsedBd, syncedSizeBreakdown: syncedBd } : {}),
           });
         }
       });
@@ -1349,7 +1489,10 @@ export class ProductionService {
       const matchedVariant = tp.variantId
         ? prod?.variants.find((v) => v.id === tp.variantId)
         : prod?.variants?.[0];
-      const cutQty = Number((tp as any).cutQty !== undefined && (tp as any).cutQty !== '' ? (tp as any).cutQty : (tp.plannedQty || 0));
+      const hasBd = tp.sizeBreakdown && Object.keys(tp.sizeBreakdown).length > 0;
+      const cutQty = hasBd
+        ? sumSizeBreakdown(tp.sizeBreakdown)
+        : Number((tp as any).cutQty !== undefined && (tp as any).cutQty !== '' ? (tp as any).cutQty : (tp.plannedQty || 0));
       return {
         productId: tp.productId,
         variantId: matchedVariant?.id || tp.variantId || null,
@@ -1359,6 +1502,7 @@ export class ProductionService {
         plannedQty: cutQty || tp.plannedQty,
         cutQty,
         sewnQty: Number((tp as any).sewnQty || 0),
+        ...(hasBd ? { sizeBreakdown: tp.sizeBreakdown, syncedSizeBreakdown: tp.syncedSizeBreakdown || {} } : {}),
       };
     });
 
@@ -3272,13 +3416,18 @@ export class ProductionService {
    * marks isStockSynced = true and isSyncedToStock = true with current timestamp and user role,
    * and updates batch status to "COMPLETED".
    */
-  async syncStockToInventory(id: number, userId?: number, userRole?: string) {
+  async syncStockToInventory(
+    id: number,
+    userId?: number,
+    userRole?: string,
+    payload?: { sizeBreakdown?: SizeBreakdownMap | null }
+  ) {
     const orderId = Number(id);
     if (!orderId || isNaN(orderId)) {
       throw new HttpException(400, 'Valid production order ID is required');
     }
 
-    return prisma.$transaction(async (tx) => {
+    const result = await prisma.$transaction(async (tx) => {
       const order = await tx.productionOrder.findUnique({
         where: { id: orderId },
         include: {
@@ -3309,17 +3458,22 @@ export class ProductionService {
       }
 
       // 1. Increment variant stock accurately (including per-size sizeStockJson when present)
-      const parsedTpList = parseTargetProducts(order.targetProducts);
-      const firstTpBreakdown = parsedTpList.find((tp: any) => tp?.sizeBreakdown)?.sizeBreakdown || null;
+      const parsedTpList: TargetProductMapping[] = parseTargetProducts(order.targetProducts);
+      const firstTp = parsedTpList.find((tp) => tp?.sizeBreakdown) || parsedTpList[0];
+      const effectiveBreakdown = resolveSyncSizeBreakdown(payload?.sizeBreakdown, firstTp, unsyncedQty);
       if (order.variantId) {
-        await incrementVariantStockFromProductionTx(tx, order.variantId, unsyncedQty, firstTpBreakdown);
+        await incrementVariantStockFromProductionTx(tx, order.variantId, unsyncedQty, effectiveBreakdown);
       } else {
         const firstVariant = await tx.productVariant.findFirst({
           where: { productId: order.productId },
         });
         if (firstVariant) {
-          await incrementVariantStockFromProductionTx(tx, firstVariant.id, unsyncedQty, firstTpBreakdown);
+          await incrementVariantStockFromProductionTx(tx, firstVariant.id, unsyncedQty, effectiveBreakdown);
         }
+      }
+
+      if (firstTp && Object.keys(effectiveBreakdown).length > 0) {
+        firstTp.syncedSizeBreakdown = mergeSyncedSizeBreakdown(firstTp.syncedSizeBreakdown, effectiveBreakdown);
       }
 
       const syncTimestamp = new Date();
@@ -3361,11 +3515,30 @@ export class ProductionService {
           stockSyncedAt: syncTimestamp,
           stockSyncedByRole: syncedRole,
           status: 'COMPLETED',
+          ...(parsedTpList.length > 0 ? { targetProducts: serializeTargetProducts(parsedTpList) } : {}),
+        },
+      });
+
+      await tx.batchActivityLog.create({
+        data: {
+          productionOrderId: orderId,
+          stage: 'COMPLETED',
+          action: 'STOCK_SYNC',
+          quantity: unsyncedQty,
+          notes: appendSizeBreakdownTagToNotes(
+            `Synced ${unsyncedQty} finished garments to sellable inventory`,
+            effectiveBreakdown
+          ),
+          userId: userId || null,
+          userName: syncedRole,
+          timestamp: syncTimestamp,
         },
       });
 
       return this.getByIdWithLogs(orderId, tx);
     });
+    emitProductionAndStockEvents(result, true);
+    return result;
   }
 
   /**
@@ -3379,10 +3552,12 @@ export class ProductionService {
     payload: {
       finalQuantity?: number;
       notes?: string;
+      sizeBreakdown?: SizeBreakdownMap | null;
       items?: Array<{
         productId: number;
         variantId?: number | null;
         quantity: number;
+        sizeBreakdown?: SizeBreakdownMap | null;
       }>;
     },
     userId?: number,
@@ -3393,7 +3568,7 @@ export class ProductionService {
       throw new HttpException(400, 'Valid production order ID is required');
     }
 
-    return prisma.$transaction(async (tx) => {
+    const result = await prisma.$transaction(async (tx) => {
       const order = await tx.productionOrder.findUnique({
         where: { id: orderId },
         include: {
@@ -3425,6 +3600,7 @@ export class ProductionService {
       if (!Array.isArray(currentTargetProducts)) currentTargetProducts = [];
 
       let totalFinishedQty = 0;
+      let aggregateSyncedBreakdown: SizeBreakdownMap = {};
       const isMultiProduct = Array.isArray(payload.items) && payload.items.length > 0;
 
       if (isMultiProduct) {
@@ -3442,24 +3618,28 @@ export class ProductionService {
             if (firstVariant) targetVariantId = firstVariant.id;
           }
 
-          if (targetVariantId) {
-            await tx.productVariant.update({
-              where: { id: targetVariantId },
-              data: {
-                stock: { increment: qty },
-              },
-            });
-          }
-
           const existingIndex = currentTargetProducts.findIndex(
             (tp) => Number(tp.productId) === pId &&
               (!targetVariantId || !tp.variantId || Number(tp.variantId) === targetVariantId)
           );
+          const matchedTp = existingIndex >= 0 ? currentTargetProducts[existingIndex] : undefined;
+          const itemBreakdown = resolveSyncSizeBreakdown(item.sizeBreakdown, matchedTp, qty);
+
+          if (targetVariantId) {
+            await incrementVariantStockFromProductionTx(tx, targetVariantId, qty, itemBreakdown);
+          }
+          aggregateSyncedBreakdown = mergeSyncedSizeBreakdown(aggregateSyncedBreakdown, itemBreakdown);
 
           if (existingIndex >= 0) {
             currentTargetProducts[existingIndex].completedQty =
               (Number(currentTargetProducts[existingIndex].completedQty) || 0) + qty;
             (currentTargetProducts[existingIndex] as any).isSynced = true;
+            if (Object.keys(itemBreakdown).length > 0) {
+              currentTargetProducts[existingIndex].syncedSizeBreakdown = mergeSyncedSizeBreakdown(
+                currentTargetProducts[existingIndex].syncedSizeBreakdown,
+                itemBreakdown
+              );
+            }
           } else {
             currentTargetProducts.push({
               productId: pId,
@@ -3468,6 +3648,7 @@ export class ProductionService {
               completedQty: qty,
               sentToWashQty: 0,
               washedQty: 0,
+              ...(Object.keys(itemBreakdown).length > 0 ? { syncedSizeBreakdown: itemBreakdown } : {}),
             });
           }
         }
@@ -3492,13 +3673,16 @@ export class ProductionService {
             if (firstVariant) targetVariantId = firstVariant.id;
           }
 
+          const firstTp = currentTargetProducts[0];
+          const itemBreakdown = resolveSyncSizeBreakdown(payload.sizeBreakdown, firstTp, qtyToPush);
+          aggregateSyncedBreakdown = mergeSyncedSizeBreakdown(aggregateSyncedBreakdown, itemBreakdown);
+
           if (targetVariantId) {
-            await tx.productVariant.update({
-              where: { id: targetVariantId },
-              data: {
-                stock: { increment: qtyToPush },
-              },
-            });
+            await incrementVariantStockFromProductionTx(tx, targetVariantId, qtyToPush, itemBreakdown);
+          }
+
+          if (firstTp && Object.keys(itemBreakdown).length > 0) {
+            firstTp.syncedSizeBreakdown = mergeSyncedSizeBreakdown(firstTp.syncedSizeBreakdown, itemBreakdown);
           }
         }
 
@@ -3539,27 +3723,38 @@ export class ProductionService {
         ? (order.notes ? `${order.notes} | Finalized to Stock: ${payload.notes.trim()}` : `Finalized to Stock: ${payload.notes.trim()}`)
         : order.notes;
 
-      // Update production order to COMPLETED & isStockSynced: true
+      // Update production order: only mark COMPLETED if total cut target is fully synced
+      const totalCutTarget = Math.max(
+        Number(order.cutQty || 0),
+        Number(order.targetQuantity || 0),
+        currentTargetProducts.reduce((s, tp) => s + Math.max(Number(tp.cutQty || 0), Number(tp.plannedQty || 0)), 0)
+      );
+      const isBatchFullyFinalized = totalCutTarget <= 0 || totalFinishedQty >= totalCutTarget;
+      const finalizedStatus = isBatchFullyFinalized
+        ? 'COMPLETED'
+        : ((order.sentToWashQty || 0) > (order.washedQty || 0) ? 'WASHING' : (order.lineSentQty || 0) > 0 ? 'LINE' : 'CUTTING');
+
       await tx.productionOrder.update({
         where: { id: orderId },
         data: {
           completedQty: totalFinishedQty,
-          isStockSynced: true,
+          isStockSynced: isBatchFullyFinalized,
           stockSyncedAt: syncTimestamp,
           stockSyncedByRole: syncedRole,
-          status: 'COMPLETED',
+          status: finalizedStatus,
           notes: finalNotes,
           targetProducts: serializeTargetProducts(currentTargetProducts.length > 0 ? currentTargetProducts : order.targetProducts),
         },
       });
 
       // Record FINALIZED activity log in batch timeline
+      const baseLogNotes = payload.notes?.trim() || `Finalized ${totalFinishedQty} finished products pushed directly to active sellable stock`;
       await tx.batchActivityLog.create({
         data: {
           productionOrderId: orderId,
           stage: 'COMPLETED',
           action: 'FINALIZED',
-          notes: payload.notes?.trim() || `Finalized ${totalFinishedQty} finished products pushed directly to active sellable stock`,
+          notes: appendSizeBreakdownTagToNotes(baseLogNotes, aggregateSyncedBreakdown),
           timestamp: syncTimestamp,
           userId: userId || null,
           userName: syncedRole,
@@ -3569,6 +3764,8 @@ export class ProductionService {
 
       return this.getByIdWithLogs(orderId, tx);
     });
+    emitProductionAndStockEvents(result, true);
+    return result;
   }
 
   /**
@@ -4307,10 +4504,12 @@ export class ProductionService {
       washDate?: string | Date;
       notes?: string;
       variantId?: number;
+      sizeBreakdown?: SizeBreakdownMap | null;
       items?: Array<{
         productId: number;
         variantId?: number | null;
         washedQty: number;
+        sizeBreakdown?: SizeBreakdownMap | null;
       }>;
     },
     userId?: number,
@@ -4321,7 +4520,7 @@ export class ProductionService {
       throw new HttpException(400, 'Valid production order ID is required');
     }
 
-    return prisma.$transaction(async (tx) => {
+    const result = await prisma.$transaction(async (tx) => {
       const order = await tx.productionOrder.findUnique({
         where: { id: orderId },
         include: { product: true, variant: true },
@@ -4349,7 +4548,12 @@ export class ProductionService {
       if (!Array.isArray(currentTargetProducts)) currentTargetProducts = [];
 
       // Determine items to log
-      let itemsToProcess: Array<{ productId: number; variantId?: number | null; washedQty: number }> = [];
+      let itemsToProcess: Array<{
+        productId: number;
+        variantId?: number | null;
+        washedQty: number;
+        sizeBreakdown?: SizeBreakdownMap | null;
+      }> = [];
 
       if (Array.isArray(payload.items) && payload.items.length > 0) {
         itemsToProcess = payload.items
@@ -4357,6 +4561,7 @@ export class ProductionService {
             productId: Number(it.productId),
             variantId: it.variantId ? Number(it.variantId) : null,
             washedQty: Math.floor(Number(it.washedQty)),
+            sizeBreakdown: it.sizeBreakdown || null,
           }))
           .filter((it) => it.washedQty > 0);
       } else {
@@ -4366,6 +4571,7 @@ export class ProductionService {
             productId: order.productId,
             variantId: payload.variantId ? Number(payload.variantId) : order.variantId,
             washedQty: washQty,
+            sizeBreakdown: payload.sizeBreakdown || null,
           }];
         }
       }
@@ -4375,11 +4581,12 @@ export class ProductionService {
       }
 
       let totalWashedThisReq = 0;
+      let aggregateSyncedBreakdown: SizeBreakdownMap = {};
 
       for (const item of itemsToProcess) {
         totalWashedThisReq += item.washedQty;
 
-        // 1. Immediately increment active sellable Product inventory (stock)
+        // 1. Immediately increment active sellable Product inventory (stock + sizeStockJson)
         let targetVariantId = item.variantId;
         if (!targetVariantId) {
           const firstVariant = await tx.productVariant.findFirst({
@@ -4388,26 +4595,27 @@ export class ProductionService {
           if (firstVariant) targetVariantId = firstVariant.id;
         }
 
-        if (targetVariantId) {
-          const matchedTp = currentTargetProducts.find(
-            (tp) => Number(tp.productId) === item.productId &&
-              (!item.variantId || !tp.variantId || Number(tp.variantId) === item.variantId)
-          );
-          const itemBreakdown = (item as any).sizeBreakdown || matchedTp?.sizeBreakdown || null;
-          await incrementVariantStockFromProductionTx(tx, targetVariantId, item.washedQty, itemBreakdown);
-        }
-
-        // 2. Update targetProducts mapping washedQty
         const existingIndex = currentTargetProducts.findIndex(
           (tp) => Number(tp.productId) === item.productId &&
             (!item.variantId || !tp.variantId || Number(tp.variantId) === item.variantId)
         );
+        const matchedTp = existingIndex >= 0 ? currentTargetProducts[existingIndex] : undefined;
+        const itemBreakdown = resolveSyncSizeBreakdown(item.sizeBreakdown, matchedTp, item.washedQty);
 
+        if (targetVariantId) {
+          await incrementVariantStockFromProductionTx(tx, targetVariantId, item.washedQty, itemBreakdown);
+        }
+        aggregateSyncedBreakdown = mergeSyncedSizeBreakdown(aggregateSyncedBreakdown, itemBreakdown);
+
+        // 2. Update targetProducts mapping washedQty & syncedSizeBreakdown (preserving cut sizeBreakdown)
         if (existingIndex >= 0) {
           currentTargetProducts[existingIndex].washedQty =
             (Number(currentTargetProducts[existingIndex].washedQty) || 0) + item.washedQty;
-          if ((item as any).sizeBreakdown && Object.keys((item as any).sizeBreakdown).length > 0) {
-            currentTargetProducts[existingIndex].sizeBreakdown = (item as any).sizeBreakdown;
+          if (Object.keys(itemBreakdown).length > 0) {
+            currentTargetProducts[existingIndex].syncedSizeBreakdown = mergeSyncedSizeBreakdown(
+              currentTargetProducts[existingIndex].syncedSizeBreakdown,
+              itemBreakdown
+            );
           }
         } else {
           currentTargetProducts.push({
@@ -4416,7 +4624,7 @@ export class ProductionService {
             plannedQty: item.washedQty,
             sentToWashQty: item.washedQty,
             washedQty: item.washedQty,
-            ...((item as any).sizeBreakdown ? { sizeBreakdown: (item as any).sizeBreakdown } : {}),
+            ...(Object.keys(itemBreakdown).length > 0 ? { syncedSizeBreakdown: itemBreakdown } : {}),
           });
         }
       }
@@ -4429,29 +4637,55 @@ export class ProductionService {
       const newWashedTotal = currentWashed + totalWashedThisReq;
 
       // Determine if fully completed:
-      // Must have forwarded all line intake to wash, and washed all sent items
-      const totalLineIntake = Number((order as any).lineSentQty || order.targetQuantity || order.completedQty || 0);
-      const allIntakeSentToWash = totalSent >= totalLineIntake && (
-        currentTargetProducts.length === 0 ||
-        currentTargetProducts.every((tp) => {
-          const lQty = Number(tp.sentToLineQty ?? tp.lineSentQty ?? 0);
-          return lQty <= 0 || (Number(tp.sentToWashQty) || 0) >= lQty;
-        })
+      // Must have zero remaining at Cutting, zero remaining on Sewing Line, and zero remaining at Wash
+      const totalCutTargetQty = Math.max(
+        Number(order.cutQty || 0),
+        Number(order.targetQuantity || 0),
+        currentTargetProducts.reduce(
+          (s, tp) => s + Math.max(Number(tp.cutQty || 0), Number(tp.plannedQty || 0)),
+          0
+        )
       );
+      const totalLineIntake = Number((order as any).lineSentQty || 0);
+      const remainingAtCutting = totalCutTargetQty > 0 ? Math.max(0, totalCutTargetQty - totalLineIntake) : 0;
+      const remainingAtLine = Math.max(0, totalLineIntake - totalSent);
+      const remainingAtWash = Math.max(0, totalSent - newWashedTotal);
 
-      let isFullyCompleted = allIntakeSentToWash && newWashedTotal >= totalSent;
+      const allIntakeSentToWash =
+        remainingAtCutting === 0 &&
+        remainingAtLine === 0 &&
+        (currentTargetProducts.length === 0 ||
+          currentTargetProducts.every((tp) => {
+            const cutTarget = Math.max(Number(tp.cutQty || 0), Number(tp.plannedQty || 0));
+            const lQty = Number(tp.sentToLineQty ?? tp.lineSentQty ?? 0);
+            const wSent = Number(tp.sentToWashQty) || 0;
+            return (cutTarget <= 0 || lQty >= cutTarget) && (lQty <= 0 || wSent >= lQty);
+          }));
+
+      let isFullyCompleted =
+        allIntakeSentToWash &&
+        remainingAtWash === 0 &&
+        (totalCutTargetQty <= 0 || newWashedTotal >= totalCutTargetQty);
+
       if (!isFullyCompleted && currentTargetProducts.length > 0 && allIntakeSentToWash) {
         const allDone = currentTargetProducts.every((tp) => {
+          const cutTarget = Math.max(Number(tp.cutQty || 0), Number(tp.plannedQty || 0));
           const lineQty = Number(tp.sentToLineQty ?? tp.lineSentQty ?? 0);
           const washQty = Number(tp.sentToWashQty) || 0;
-          const targetForTp = lineQty > 0 ? lineQty : (washQty > 0 ? washQty : (Number(tp.plannedQty) || 0));
-          return (Number(tp.washedQty) || 0) >= targetForTp;
+          const targetForTp = Math.max(cutTarget, lineQty, washQty);
+          return targetForTp <= 0 || (Number(tp.washedQty) || 0) >= targetForTp;
         });
         if (allDone) isFullyCompleted = true;
       }
 
       const syncDate = payload.washDate ? new Date(payload.washDate) : new Date();
-      const newStatus = isFullyCompleted ? 'COMPLETED' : 'WASHING';
+      const newStatus = isFullyCompleted
+        ? 'COMPLETED'
+        : remainingAtWash > 0
+        ? 'WASHING'
+        : remainingAtLine > 0
+        ? 'LINE'
+        : 'CUTTING';
 
       // Collect item breakdown for activity log
       const washedDetails: string[] = [];
@@ -4466,9 +4700,10 @@ export class ProductionService {
         ? washedDetails.join(', ')
         : `+${totalWashedThisReq} Pcs of ${order.product?.name || 'Garments'}`;
       const actionName = isFullyCompleted ? 'WASH_COMPLETED' : 'STOCK_SYNC';
-      const washSyncNotes = payload.notes?.trim()
+      const baseWashNotes = payload.notes?.trim()
         ? `Washed & Synced to Sellable Stock: ${breakdown} (Status: ${newStatus}) — Notes: ${payload.notes.trim()}`
         : `Washed & Synced to Sellable Stock: ${breakdown} (Status: ${newStatus})`;
+      const washSyncNotes = appendSizeBreakdownTagToNotes(baseWashNotes, aggregateSyncedBreakdown);
 
       // Log BatchActivityLog
       await tx.batchActivityLog.create({
@@ -4499,6 +4734,8 @@ export class ProductionService {
 
       return this.getByIdWithLogs(updated.id, tx);
     });
+    emitProductionAndStockEvents(result, true);
+    return result;
   }
 
   /**
@@ -5093,7 +5330,7 @@ export class ProductionService {
       throw new HttpException(400, 'Valid production order ID and log ID are required');
     }
 
-    return prisma.$transaction(async (tx) => {
+    const result = await prisma.$transaction(async (tx) => {
       const log = await tx.batchActivityLog.findUnique({
         where: { id: targetLogId },
       });
@@ -5126,32 +5363,35 @@ export class ProductionService {
       const act = (log.action || '').toUpperCase();
       const stg = (log.stage || '').toUpperCase();
       const qty = Number(log.quantity) || 0;
+      const isStockRevert =
+        act.includes('STOCK') || act.includes('WASHED') || act.includes('WASH_COMPLETED') || act.includes('FINALIZED');
 
-      // 1. Revert Stock Sync / Wash Output
-      if (act.includes('STOCK') || act.includes('WASHED') || act.includes('WASH_COMPLETED')) {
+      // 1. Revert Stock Sync / Wash Output / Finalized Stock
+      if (isStockRevert) {
+        const revertedBreakdown = extractSizeBreakdownFromNotes(log.notes);
+        const hasRevertedBd = Object.keys(revertedBreakdown).length > 0;
+
         if (qty > 0) {
           if (order.variantId) {
-            const variant = await tx.productVariant.findUnique({ where: { id: order.variantId } });
-            if (variant) {
-              await tx.productVariant.update({
-                where: { id: variant.id },
-                data: { stock: Math.max(0, variant.stock - qty) },
-              });
-            }
+            await decrementVariantStockFromProductionTx(
+              tx,
+              order.variantId,
+              qty,
+              hasRevertedBd ? revertedBreakdown : null
+            );
           } else if (currentTargetProducts.length > 0) {
             let remainingRevert = qty;
             for (const tp of currentTargetProducts) {
               const vId = tp.variantId || order.variantId;
-              const wQty = Number(tp.washedQty || 0);
+              const wQty = Number(tp.washedQty || tp.completedQty || 0);
               if (vId && wQty > 0 && remainingRevert > 0) {
                 const revertThis = Math.min(remainingRevert, wQty);
-                const variant = await tx.productVariant.findUnique({ where: { id: Number(vId) } });
-                if (variant) {
-                  await tx.productVariant.update({
-                    where: { id: variant.id },
-                    data: { stock: Math.max(0, variant.stock - revertThis) },
-                  });
-                }
+                await decrementVariantStockFromProductionTx(
+                  tx,
+                  Number(vId),
+                  revertThis,
+                  hasRevertedBd ? revertedBreakdown : null
+                );
                 remainingRevert -= revertThis;
               }
             }
@@ -5162,6 +5402,9 @@ export class ProductionService {
         const newCompletedQty = Math.max(0, (order.completedQty || 0) - qty);
         currentTargetProducts.forEach((tp) => {
           tp.washedQty = Math.max(0, (Number(tp.washedQty) || 0) - qty);
+          if (hasRevertedBd && tp.syncedSizeBreakdown) {
+            tp.syncedSizeBreakdown = subtractSyncedSizeBreakdown(tp.syncedSizeBreakdown, revertedBreakdown);
+          }
         });
 
         await tx.productionOrder.update({
@@ -5169,7 +5412,7 @@ export class ProductionService {
           data: {
             washedQty: newWashedQty,
             completedQty: newCompletedQty,
-            status: 'WASHING',
+            status: act.includes('FINALIZED') && (order.sentToWashQty || 0) === 0 ? 'FINISHING' : 'WASHING',
             isStockSynced: false,
             stockSyncedAt: null,
             targetProducts: serializeTargetProducts(currentTargetProducts),
@@ -5239,6 +5482,8 @@ export class ProductionService {
 
       return this.getByIdWithLogs(order.id, tx);
     });
+    emitProductionAndStockEvents(result, true);
+    return result;
   }
 
   /**

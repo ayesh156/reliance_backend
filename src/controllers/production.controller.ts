@@ -244,7 +244,7 @@ export class ProductionController {
       }
       const userId = (req as any).user?.id;
       const userRole = (req as any).user?.role;
-      const updatedOrder = await productionService.syncStockToInventory(id, userId, userRole);
+      const updatedOrder = await productionService.syncStockToInventory(id, userId, userRole, req.body);
       return sendSuccess(res, updatedOrder);
     } catch (err) {
       next(err);
