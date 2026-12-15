@@ -1392,22 +1392,33 @@ export class ReportService {
         ? Object.entries(cleanedBd).map(([sz, q]) => `${sz}:${q}`).join(', ')
         : '';
 
-      const saleDates = Array.from(acc.saleDatesSet)
-        .filter(Boolean)
-        .sort((a, b) => b.localeCompare(a));
-      const saleDateText = saleDates.join(', ');
-
-      // Build newest-first per-date sold/returned breakdown (sum of dateEntries matches shop totals)
+      // Build chronological ASC (earliest-to-latest) per-date sold/returned breakdown
+      // Note: `orders` is queried `createdAt: 'desc'`, so reverse each day's invoiceNumbers for ASC order
       const dateEntries = Array.from(acc.dateEntriesMap.values())
         .filter((entry) => Boolean(entry.date))
-        .sort((a, b) => b.date.localeCompare(a.date))
+        .sort((a, b) => a.date.localeCompare(b.date))
         .map((entry) => ({
           date: entry.date,
           soldQty: entry.soldQty,
           returnedQty: entry.returnedQty,
           netQty: entry.soldQty - entry.returnedQty,
-          invoiceNumbers: entry.invoiceNumbers,
+          invoiceNumbers: [...entry.invoiceNumbers].reverse(),
         }));
+
+      // Derive saleDates, invoiceNumbers, and dateBreakdownLines in matching chronological ASC order
+      const saleDates = dateEntries.map((entry) => entry.date);
+      const saleDateText = saleDates.join(', ');
+
+      const chronologicalInvoiceNumbers: string[] = [];
+      const seenInvoices = new Set<string>();
+      for (const entry of dateEntries) {
+        for (const inv of entry.invoiceNumbers) {
+          if (!seenInvoices.has(inv)) {
+            seenInvoices.add(inv);
+            chronologicalInvoiceNumbers.push(inv);
+          }
+        }
+      }
 
       const dateBreakdownLines = dateEntries.map((entry) => {
         if (entry.soldQty > 0 && entry.returnedQty > 0) {
@@ -1419,6 +1430,9 @@ export class ReportService {
         return `${entry.date} (${entry.soldQty})`;
       });
       const dateBreakdownText = dateBreakdownLines.join(', ');
+
+      const firstPurchaseDate = dateEntries[0]?.date || formatColomboYMD(acc.lastPurchaseDate);
+      const lastPurchaseDate = dateEntries[dateEntries.length - 1]?.date || formatColomboYMD(acc.lastPurchaseDate);
 
       return {
         customerId: acc.customerId,
@@ -1433,7 +1447,7 @@ export class ReportService {
         variantLabel: Array.from(acc.variantLabels).slice(0, 3).join(', '),
         invoiceCount: acc.invoiceIds.size,
         invoiceIds: Array.from(acc.invoiceIds),
-        invoiceNumbers: acc.invoiceNumbers,
+        invoiceNumbers: chronologicalInvoiceNumbers,
         soldQty: acc.soldQty,
         returnedQty: acc.returnedQty,
         netQty,
@@ -1445,7 +1459,8 @@ export class ReportService {
         dateEntries,
         dateBreakdownLines,
         dateBreakdownText,
-        lastPurchaseDate: formatColomboYMD(acc.lastPurchaseDate),
+        firstPurchaseDate,
+        lastPurchaseDate,
       };
     });
 
@@ -1515,6 +1530,7 @@ export class ReportService {
           }>;
           dateBreakdownLines: string[];
           dateBreakdownText: string;
+          firstPurchaseDate: string;
           lastPurchaseDate: string;
         }>;
       }
@@ -1566,6 +1582,7 @@ export class ReportService {
         dateEntries: r.dateEntries,
         dateBreakdownLines: r.dateBreakdownLines,
         dateBreakdownText: r.dateBreakdownText,
+        firstPurchaseDate: r.firstPurchaseDate,
         lastPurchaseDate: r.lastPurchaseDate,
       });
     }
@@ -1573,14 +1590,19 @@ export class ReportService {
     const productGroups = Array.from(groupMap.values())
       .map((pg) => {
         const denom = pg.totalNetQty > 0 ? pg.totalNetQty : 0;
+        // Sort shops strictly chronologically ASC (earliest sale date first -> latest last)
         const shopsSorted = [...pg.shops]
           .map((s) => ({
             ...s,
             sharePercent: denom > 0 ? Math.round((Math.max(0, s.netQty) / denom) * 1000) / 10 : 0,
           }))
           .sort((a, b) => {
+            const firstCmp = a.firstPurchaseDate.localeCompare(b.firstPurchaseDate);
+            if (firstCmp !== 0) return firstCmp;
+            const lastCmp = a.lastPurchaseDate.localeCompare(b.lastPurchaseDate);
+            if (lastCmp !== 0) return lastCmp;
             if (b.netQty !== a.netQty) return b.netQty - a.netQty;
-            return b.netValue - a.netValue;
+            return a.shopName.localeCompare(b.shopName);
           });
 
         return {
