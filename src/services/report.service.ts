@@ -1085,8 +1085,8 @@ export class ReportService {
   /**
    * 4A. PRODUCT-WISE SHOP QUANTITY DISTRIBUTION REPORT
    * Aggregates exact outbound sold quantities, returned quantities, net quantities,
-   * size breakdowns, invoice counts, and net sales value per shop/customer for a
-   * selected Date Range and optional Product / Variant / Size filter.
+   * per-date dispatch/return breakdowns, size breakdowns, invoice counts, and net
+   * sales value per shop/customer for a selected Date Range and optional Product / Variant / Size filter.
    */
   async getProductShopDistributionReport(params: {
     dateFilter: DateFilterResult;
@@ -1199,7 +1199,15 @@ export class ReportService {
       };
     });
 
-    // 3. Aggregate shop-wise distribution rows
+    // 3. Aggregate shop-wise distribution rows (including exact per-date sold/returned breakdown)
+    interface DateEntryAccumulator {
+      date: string;
+      soldQty: number;
+      returnedQty: number;
+      invoiceNumbersSet: Set<string>;
+      invoiceNumbers: string[];
+    }
+
     interface ShopDistAccumulator {
       key: string;
       customerId: number | null;
@@ -1221,6 +1229,7 @@ export class ReportService {
       returnedAmount: number;
       sizeBreakdownMap: Record<string, number>;
       saleDatesSet: Set<string>;
+      dateEntriesMap: Map<string, DateEntryAccumulator>;
       lastPurchaseDate: Date;
     }
 
@@ -1308,6 +1317,7 @@ export class ReportService {
             returnedAmount: 0,
             sizeBreakdownMap: {},
             saleDatesSet: new Set<string>(),
+            dateEntriesMap: new Map<string, DateEntryAccumulator>(),
             lastPurchaseDate: order.createdAt,
           };
           grouped.set(groupKey, acc);
@@ -1322,6 +1332,26 @@ export class ReportService {
         const orderYmd = formatColomboYMD(order.createdAt);
         if (orderYmd) {
           acc.saleDatesSet.add(orderYmd);
+          let dateAcc = acc.dateEntriesMap.get(orderYmd);
+          if (!dateAcc) {
+            dateAcc = {
+              date: orderYmd,
+              soldQty: 0,
+              returnedQty: 0,
+              invoiceNumbersSet: new Set<string>(),
+              invoiceNumbers: [],
+            };
+            acc.dateEntriesMap.set(orderYmd, dateAcc);
+          }
+          if (!dateAcc.invoiceNumbersSet.has(invRef)) {
+            dateAcc.invoiceNumbersSet.add(invRef);
+            dateAcc.invoiceNumbers.push(invRef);
+          }
+          if (isRet) {
+            dateAcc.returnedQty += effectiveQty;
+          } else {
+            dateAcc.soldQty += effectiveQty;
+          }
         }
         if (!acc.invoiceNumbersSet.has(invRef)) {
           acc.invoiceNumbersSet.add(invRef);
@@ -1367,6 +1397,29 @@ export class ReportService {
         .sort((a, b) => b.localeCompare(a));
       const saleDateText = saleDates.join(', ');
 
+      // Build newest-first per-date sold/returned breakdown (sum of dateEntries matches shop totals)
+      const dateEntries = Array.from(acc.dateEntriesMap.values())
+        .filter((entry) => Boolean(entry.date))
+        .sort((a, b) => b.date.localeCompare(a.date))
+        .map((entry) => ({
+          date: entry.date,
+          soldQty: entry.soldQty,
+          returnedQty: entry.returnedQty,
+          netQty: entry.soldQty - entry.returnedQty,
+          invoiceNumbers: entry.invoiceNumbers,
+        }));
+
+      const dateBreakdownLines = dateEntries.map((entry) => {
+        if (entry.soldQty > 0 && entry.returnedQty > 0) {
+          return `${entry.date} (+${entry.soldQty} / -${entry.returnedQty} Ret)`;
+        }
+        if (entry.returnedQty > 0) {
+          return `${entry.date} (-${entry.returnedQty} Ret)`;
+        }
+        return `${entry.date} (${entry.soldQty})`;
+      });
+      const dateBreakdownText = dateBreakdownLines.join(', ');
+
       return {
         customerId: acc.customerId,
         shopName: acc.shopName,
@@ -1389,6 +1442,9 @@ export class ReportService {
         totalValue,
         saleDates,
         saleDateText,
+        dateEntries,
+        dateBreakdownLines,
+        dateBreakdownText,
         lastPurchaseDate: formatColomboYMD(acc.lastPurchaseDate),
       };
     });
@@ -1450,6 +1506,15 @@ export class ReportService {
           netValue: number;
           saleDates: string[];
           saleDateText: string;
+          dateEntries: Array<{
+            date: string;
+            soldQty: number;
+            returnedQty: number;
+            netQty: number;
+            invoiceNumbers: string[];
+          }>;
+          dateBreakdownLines: string[];
+          dateBreakdownText: string;
           lastPurchaseDate: string;
         }>;
       }
@@ -1498,6 +1563,9 @@ export class ReportService {
         netValue: r.totalValue,
         saleDates: r.saleDates,
         saleDateText: r.saleDateText,
+        dateEntries: r.dateEntries,
+        dateBreakdownLines: r.dateBreakdownLines,
+        dateBreakdownText: r.dateBreakdownText,
         lastPurchaseDate: r.lastPurchaseDate,
       });
     }
