@@ -394,10 +394,17 @@ export function enrichProductionOrderWithMaterialDetails(order: any): any {
     }];
   }
 
-  // Standardize each usage row
+  // Standardize each usage row and hydrate unit price / line cost with legacy fallback
   const enrichedUsages = rawUsages.map((u: any) => {
     const pCount = Number(u.piecesCount ?? u.pieces ?? u.rolls ?? u.rollCount ?? (totalRolls > 0 ? totalRolls : 1));
     const issued = Number(u.issuedQty ?? u.cuttingQty ?? u.qty ?? u.quantity ?? (totalYards > 0 ? totalYards : 0));
+    const effectiveUnitPrice =
+      Number(u.unitPrice) > 0
+        ? Number(u.unitPrice)
+        : Number(u.unitCost) > 0
+          ? Number(u.unitCost)
+          : Number(u.rawMaterial?.unitCostAverage ?? u.rawMaterial?.unitPrice ?? u.rawMaterial?.costPrice ?? 0);
+    const lineTotalCost = Number((effectiveUnitPrice * issued).toFixed(2));
     return {
       ...u,
       piecesCount: pCount,
@@ -409,8 +416,39 @@ export function enrichProductionOrderWithMaterialDetails(order: any): any {
       quantity: issued,
       allocatedYards: issued,
       fabricYards: issued,
+      unitPrice: effectiveUnitPrice,
+      unitCost: effectiveUnitPrice,
+      lineTotalCost,
     };
   });
+
+  const totalMaterialCost = Number(
+    enrichedUsages.reduce((sum: number, u: any) => sum + Number(u.lineTotalCost || 0), 0).toFixed(2)
+  );
+
+  // Resolve total cut pieces across targetProducts (or fallback to order.cutQty / targetQuantity)
+  let totalPieces = Number(order.cutQty || 0);
+  if (totalPieces <= 0) {
+    let parsedTp = order.targetProducts;
+    if (typeof parsedTp === 'string') {
+      try {
+        parsedTp = JSON.parse(parsedTp);
+      } catch {
+        parsedTp = null;
+      }
+    }
+    if (Array.isArray(parsedTp) && parsedTp.length > 0) {
+      totalPieces = parsedTp.reduce(
+        (sum: number, tp: any) =>
+          sum + (Number(tp?.cutQty ?? tp?.plannedQty ?? tp?.targetQuantity ?? tp?.quantity) || 0),
+        0
+      );
+    }
+    if (totalPieces <= 0) {
+      totalPieces = Number(order.targetQuantity || order.completedQty || 0);
+    }
+  }
+  const costPerPiece = totalPieces > 0 ? Number((totalMaterialCost / totalPieces).toFixed(2)) : 0;
 
   const finalRolls = totalRolls > 0 ? totalRolls : (enrichedUsages.length > 0 ? enrichedUsages[0].piecesCount : 1);
 
@@ -444,6 +482,8 @@ export function enrichProductionOrderWithMaterialDetails(order: any): any {
     rolls: finalRolls,
     rollCount: finalRolls,
     rollsUsed: finalRolls,
+    totalMaterialCost,
+    costPerPiece,
     materialUsages: enrichedUsages,
     materials: enrichedUsages,
   };
@@ -459,6 +499,7 @@ export interface ProductionMaterialInput {
   pieces?: number;
   returnedQty?: number;
   unitCost?: number;
+  unitPrice?: number;
   returnReason?: string;
   targetProducts?: TargetProductMapping[];
 }
@@ -771,7 +812,12 @@ export class ProductionService {
         rawMaterialId: rmId,
         issuedQty: issued,
         piecesCount: pieces,
-        unitCost: m.unitCost !== undefined ? Number(m.unitCost) : undefined,
+        unitCost:
+          m.unitPrice !== undefined && m.unitPrice !== null
+            ? Number(m.unitPrice)
+            : m.unitCost !== undefined && m.unitCost !== null
+              ? Number(m.unitCost)
+              : undefined,
         targetProducts: Array.isArray(m.targetProducts) ? m.targetProducts : [],
       };
     });
@@ -839,8 +885,8 @@ export class ProductionService {
           reference: `Cutting log for Batch #${productionNo} (${resolvedGarmentName} - ${mat.issuedQty} ${item.unit}, ${mat.piecesCount} Rolls/Pcs)`,
         });
 
-        if (mat.unitCost === undefined) {
-          mat.unitCost = item.unitCostAverage;
+        if (mat.unitCost === undefined || isNaN(mat.unitCost) || mat.unitCost <= 0) {
+          mat.unitCost = Number(item.unitCostAverage || 0);
         }
       }
 
@@ -926,7 +972,7 @@ export class ProductionService {
           materialUsages: {
             include: {
               rawMaterial: {
-                select: { id: true, name: true, code: true, unit: true, currentStock: true },
+                select: { id: true, name: true, code: true, unit: true, currentStock: true, unitCostAverage: true },
               },
             },
           },
@@ -975,7 +1021,11 @@ export class ProductionService {
         ? sanitizedMaterials
             .map((m) => {
               const item = rmMap.get(m.rawMaterialId);
-              return `${m.issuedQty} ${item?.unit || 'units'} of ${item?.name || 'Material'} (${m.piecesCount} Roll${m.piecesCount > 1 ? 's' : ''})`;
+              const unitLabel = item?.unit || 'units';
+              const priceTag = m.unitCost && m.unitCost > 0
+                ? ` @ Rs. ${Number(m.unitCost).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}/${unitLabel}`
+                : '';
+              return `${m.issuedQty} ${unitLabel} of ${item?.name || 'Material'}${priceTag} (${m.piecesCount} Roll${m.piecesCount > 1 ? 's' : ''})`;
             })
             .join(', ')
         : '0 raw materials (Finishing-First run; fabrics can be cut and allocated later)';
@@ -1211,7 +1261,12 @@ export class ProductionService {
         piecesCount: pieces,
         returnedQty: returned,
         netConsumedQty: net,
-        unitCost: m.unitCost !== undefined ? Number(m.unitCost) : undefined,
+        unitCost:
+          m.unitPrice !== undefined && m.unitPrice !== null
+            ? Number(m.unitPrice)
+            : m.unitCost !== undefined && m.unitCost !== null
+              ? Number(m.unitCost)
+              : undefined,
         returnReason: m.returnReason?.trim() || null,
         targetProducts: Array.isArray(m.targetProducts) ? m.targetProducts : [],
       };
@@ -1275,8 +1330,8 @@ export class ProductionService {
         }
 
         // Set unitCost from item if not supplied
-        if (mat.unitCost === undefined) {
-          mat.unitCost = item.unitCostAverage;
+        if (mat.unitCost === undefined || isNaN(mat.unitCost) || mat.unitCost <= 0) {
+          mat.unitCost = Number(item.unitCostAverage || 0);
         }
       }
 
@@ -1333,7 +1388,7 @@ export class ProductionService {
           materialUsages: {
             include: {
               rawMaterial: {
-                select: { id: true, name: true, code: true, unit: true, currentStock: true },
+                select: { id: true, name: true, code: true, unit: true, currentStock: true, unitCostAverage: true },
               },
             },
           },
@@ -1541,7 +1596,12 @@ export class ProductionService {
           piecesCount: pieces,
           returnedQty: returned,
           netConsumedQty: net,
-          unitCost: m.unitCost !== undefined ? Number(m.unitCost) : undefined,
+          unitCost:
+            m.unitPrice !== undefined && m.unitPrice !== null
+              ? Number(m.unitPrice)
+              : m.unitCost !== undefined && m.unitCost !== null
+                ? Number(m.unitCost)
+                : undefined,
           returnReason: m.returnReason?.trim() || null,
           targetProducts: Array.isArray(m.targetProducts) ? m.targetProducts : [],
         };
@@ -1711,8 +1771,8 @@ export class ProductionService {
           });
         }
 
-        if (mat.unitCost === undefined) {
-          mat.unitCost = item.unitCostAverage;
+        if (mat.unitCost === undefined || isNaN(mat.unitCost) || mat.unitCost <= 0) {
+          mat.unitCost = Number(item.unitCostAverage || 0);
         }
       }
 
@@ -1848,7 +1908,11 @@ export class ProductionService {
       const matSummary = sanitizedMaterials
         .map((m) => {
           const item = rmMap.get(m.rawMaterialId);
-          return `${m.issuedQty} ${item?.unit || 'units'} of ${item?.name || 'Material'} (${m.piecesCount} Roll${m.piecesCount > 1 ? 's' : ''})`;
+          const unitLabel = item?.unit || 'units';
+          const priceTag = m.unitCost && m.unitCost > 0
+            ? ` @ Rs. ${Number(m.unitCost).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}/${unitLabel}`
+            : '';
+          return `${m.issuedQty} ${unitLabel} of ${item?.name || 'Material'}${priceTag} (${m.piecesCount} Roll${m.piecesCount > 1 ? 's' : ''})`;
         })
         .join(', ');
 
@@ -2484,7 +2548,7 @@ export class ProductionService {
           materialUsages: {
             include: {
               rawMaterial: {
-                select: { id: true, name: true, code: true, unit: true, currentStock: true },
+                select: { id: true, name: true, code: true, unit: true, currentStock: true, unitCostAverage: true },
               },
             },
           },
@@ -2656,7 +2720,7 @@ export class ProductionService {
           materialUsages: {
             include: {
               rawMaterial: {
-                select: { id: true, name: true, code: true, unit: true },
+                select: { id: true, name: true, code: true, unit: true, unitCostAverage: true },
               },
             },
           },
@@ -3828,7 +3892,12 @@ export class ProductionService {
           rawMaterialId: rmId,
           issuedQty: issued,
           piecesCount: pieces,
-          unitCost: m.unitCost !== undefined ? Number(m.unitCost) : undefined,
+          unitCost:
+            m.unitPrice !== undefined && m.unitPrice !== null
+              ? Number(m.unitPrice)
+              : m.unitCost !== undefined && m.unitCost !== null
+                ? Number(m.unitCost)
+                : undefined,
         };
       });
 
