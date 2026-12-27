@@ -17,6 +17,9 @@ router.get('/receipts/:receiptId', verifyToken, requireRole('ADMIN', 'STAFF', 'C
 // Customer 80mm statement endpoint: profile + all orders + payment methods breakdown
 router.get('/:id/statement', verifyToken, requireRole('ADMIN', 'STAFF', 'CASHIER', 'REP'), customerController.getCustomerStatement);
 
+// Customer 3-column Account & PD Cheque Statement endpoint
+router.get('/:id/pd-statement', verifyToken, requireRole('ADMIN', 'STAFF', 'CASHIER', 'REP'), customerController.getCustomerPdStatement);
+
 // Customer monthly ledger endpoint for Slide-Over Side Drawer
 router.get('/:id/monthly-ledger', verifyToken, requireRole('ADMIN', 'STAFF', 'CASHIER', 'REP'), customerController.getCustomerMonthlyLedger);
 

@@ -272,3 +272,23 @@ export const getCustomerMonthlyLedger = async (req: Request, res: Response, next
     next(err);
   }
 };
+
+/**
+ * GET /api/customers/:id/pd-statement
+ * Retrieve 3-column Customer Account & Post-Dated (PD) Cheque Statement data
+ */
+export const getCustomerPdStatement = async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const rawId = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id;
+    const customerId = parseInt(String(rawId), 10);
+    if (!customerId || isNaN(customerId) || customerId <= 0) {
+      return res.status(400).json({ error: 'Valid positive customer ID is required' });
+    }
+    const startDate = typeof req.query.startDate === 'string' ? req.query.startDate.trim() : undefined;
+    const endDate = typeof req.query.endDate === 'string' ? req.query.endDate.trim() : undefined;
+    const pdStatement = await customerService.getCustomerPdStatement(customerId, { startDate, endDate });
+    sendSuccess(res, pdStatement);
+  } catch (err) {
+    next(err);
+  }
+};

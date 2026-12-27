@@ -6,6 +6,7 @@ import { PaymentService } from './payment.service.ts';
 import { resolveDateFilter, formatColomboYMD } from './report.service.ts';
 import { parseOrderStructuredNotes } from './order.service.ts';
 import { computeReconciledOrderAmounts } from '../utils/orderLedger.ts';
+import { consolidatePhysicalCheques } from '../utils/chequeConsolidator.ts';
 
 function resolveTownName(city?: string | null, address?: string | null): string {
   const toTitle = (s: string) =>
@@ -1025,6 +1026,323 @@ export class CustomerService {
       },
       invoices,
       returnRecords,
+    };
+  }
+
+  /**
+   * Build structured 3-column Customer Account & Post-Dated (PD) Cheque Statement payload.
+   * Consolidates multi-invoice physical cheques via `consolidatePhysicalCheques` so a single
+   * cheque spanning multiple bills is never duplicated across rows.
+   */
+  async getCustomerPdStatement(
+    customerId: number,
+    params: { startDate?: string; endDate?: string } = {}
+  ) {
+    const id = Number(customerId);
+    if (!id || isNaN(id)) {
+      throw new HttpException(400, 'Invalid customer ID');
+    }
+
+    const customer = await prisma.customer.findUnique({
+      where: { id },
+      select: {
+        id: true,
+        name: true,
+        phone: true,
+        address: true,
+        city: true,
+        creditLimit: true,
+        outstandingBalance: true,
+        orders: {
+          where: { status: { not: OrderStatus.CANCELLED } },
+          select: {
+            id: true,
+            invoiceNumber: true,
+            totalAmount: true,
+            paidAmount: true,
+            isReturnBill: true,
+            returnCreditApplied: true,
+            refundedCashAmount: true,
+            paymentMethod: true,
+            status: true,
+            createdAt: true,
+            updatedAt: true,
+            payments: {
+              select: {
+                id: true,
+                orderId: true,
+                amount: true,
+                method: true,
+                reference: true,
+                chequeDate: true,
+                chequeStatus: true,
+                chequeDescription: true,
+                chequeGroupId: true,
+                customerReceiptId: true,
+                createdAt: true,
+                customerReceipt: {
+                  select: { id: true, receiptNumber: true },
+                },
+              },
+              orderBy: { createdAt: 'asc' },
+            },
+          },
+          orderBy: { createdAt: 'asc' },
+        },
+      },
+    });
+
+    if (!customer) {
+      throw new HttpException(404, 'Customer record not found');
+    }
+
+    const round2 = (v: number) => Math.round((Number(v) || 0) * 100) / 100;
+    const todayYmd = formatColomboYMD(new Date());
+    const firstOrder = customer.orders[0];
+    const firstBillDate = firstOrder ? formatColomboYMD(firstOrder.createdAt) : todayYmd;
+
+    const fromDate =
+      params.startDate && /^\d{4}-\d{2}-\d{2}/.test(params.startDate.trim())
+        ? params.startDate.trim().slice(0, 10)
+        : firstBillDate;
+    const toDate =
+      params.endDate && /^\d{4}-\d{2}-\d{2}/.test(params.endDate.trim())
+        ? params.endDate.trim().slice(0, 10)
+        : todayYmd;
+
+    let totalBilled = 0;
+    let totalReturns = 0;
+    let positiveInvoiceDue = 0;
+    let totalReturnCreditAppliedToOrders = 0;
+    let totalCreditReturnBills = 0;
+    let lastActivityDate = firstBillDate;
+
+    const column1Bills: Array<{
+      date: string;
+      invoiceNumber: string;
+      type: 'SALE' | 'RETURN';
+      amount: number;
+      status: string;
+    }> = [];
+
+    const allChequePayments: any[] = [];
+    const nonChequePayments: Array<{
+      date: string;
+      method: 'CASH' | 'CARD' | 'BANK' | 'RETURN_CREDIT';
+      reference: string;
+      amount: number;
+    }> = [];
+
+    for (const o of customer.orders) {
+      const oYmd = formatColomboYMD(o.createdAt);
+      if (oYmd > lastActivityDate) lastActivityDate = oYmd;
+      const inRange = oYmd >= fromDate && oYmd <= toDate;
+
+      const amt = Number(o.totalAmount) || 0;
+      const paid = Number(o.paidAmount) || 0;
+      const isRet = Boolean(o.isReturnBill || amt < 0);
+      const invNo = o.invoiceNumber || `INV${o.id}`;
+
+      const returnCreditOnOrder = (o.payments || [])
+        .filter((p) => String(p.method || '').toUpperCase() === 'RETURN_CREDIT')
+        .reduce((s, p) => s + Math.max(0, Number(p.amount) || 0), 0);
+
+      if (isRet) {
+        const absVal = round2(Math.abs(amt));
+        const method = String(o.paymentMethod || '').toUpperCase();
+        if (method !== 'CASH') {
+          totalCreditReturnBills += absVal;
+        }
+        if (inRange) {
+          totalReturns = round2(totalReturns + absVal);
+          column1Bills.push({
+            date: oYmd,
+            invoiceNumber: invNo,
+            type: 'RETURN',
+            amount: -absVal,
+            status: String(o.status || 'COMPLETED'),
+          });
+        }
+      } else {
+        const grossAmt = round2(Math.max(0, amt));
+        const dueAmount = Math.max(0, round2(amt - paid));
+        positiveInvoiceDue += dueAmount;
+        totalReturnCreditAppliedToOrders += returnCreditOnOrder;
+
+        if (inRange) {
+          totalBilled = round2(totalBilled + grossAmt);
+          column1Bills.push({
+            date: oYmd,
+            invoiceNumber: invNo,
+            type: 'SALE',
+            amount: grossAmt,
+            status: String(o.status || 'COMPLETED'),
+          });
+        }
+      }
+
+      for (const p of o.payments || []) {
+        const pYmd = formatColomboYMD(p.createdAt);
+        if (pYmd > lastActivityDate) lastActivityDate = pYmd;
+        const rawMethod = String(p.method || 'CASH').toUpperCase();
+
+        if (rawMethod === 'CHEQUE') {
+          allChequePayments.push({
+            ...p,
+            order: {
+              id: o.id,
+              invoiceNumber: invNo,
+              customerId: customer.id,
+              customer: {
+                id: customer.id,
+                name: customer.name,
+                phone: customer.phone,
+                address: customer.address,
+                city: customer.city,
+                outstandingBalance: customer.outstandingBalance,
+              },
+            },
+          });
+        } else if (pYmd >= fromDate && pYmd <= toDate) {
+          let mappedMethod: 'CASH' | 'CARD' | 'BANK' | 'RETURN_CREDIT' = 'CASH';
+          if (rawMethod === 'CARD') mappedMethod = 'CARD';
+          else if (rawMethod.includes('BANK') || rawMethod === 'TRANSFER') mappedMethod = 'BANK';
+          else if (rawMethod === 'RETURN_CREDIT') mappedMethod = 'RETURN_CREDIT';
+
+          nonChequePayments.push({
+            date: pYmd,
+            method: mappedMethod,
+            reference: p.reference ? `${invNo} (${p.reference})` : invNo,
+            amount: round2(Number(p.amount) || 0),
+          });
+        }
+      }
+    }
+
+    const consolidatedCheques = consolidatePhysicalCheques(allChequePayments);
+
+    let totalCashAndCardPaid = 0;
+    const column2Payments: Array<{
+      date: string;
+      method: 'CASH' | 'CARD' | 'BANK' | 'CHEQUE_CLEARED' | 'RETURN_CREDIT';
+      reference: string;
+      chequeNumber?: string;
+      bankName?: string;
+      amount: number;
+    }> = [];
+
+    for (const p of nonChequePayments) {
+      if (p.method !== 'RETURN_CREDIT') {
+        totalCashAndCardPaid = round2(totalCashAndCardPaid + p.amount);
+      }
+      column2Payments.push({
+        date: p.date,
+        method: p.method,
+        reference: p.reference,
+        amount: p.amount,
+      });
+    }
+
+    let clearedCount = 0;
+    let clearedAmount = 0;
+    let pendingCount = 0;
+    let pendingAmount = 0;
+    let bouncedCount = 0;
+    let bouncedAmount = 0;
+
+    const column3PendingPdCheques: Array<{
+      maturityDate: string;
+      receivedDate: string;
+      chequeNumber: string;
+      bankName: string;
+      invoiceNumbersText: string;
+      description: string;
+      amount: number;
+      isOverdue: boolean;
+    }> = [];
+
+    for (const chq of consolidatedCheques) {
+      const status = String(chq.chequeStatus || 'PENDING').toUpperCase();
+      const chqAmt = round2(Number(chq.amount) || 0);
+      const chqDateYmd = chq.chequeDate || formatColomboYMD(chq.maturityDate || chq.createdAt);
+
+      if (status === 'CLEARED') {
+        if (chqDateYmd >= fromDate && chqDateYmd <= toDate) {
+          clearedCount += 1;
+          clearedAmount = round2(clearedAmount + chqAmt);
+          column2Payments.push({
+            date: chqDateYmd,
+            method: 'CHEQUE_CLEARED',
+            reference: chq.invoiceNumberText || '-',
+            chequeNumber: chq.chequeNumber,
+            bankName: chq.bankName,
+            amount: chqAmt,
+          });
+        }
+      } else if (status === 'BOUNCED') {
+        bouncedCount += 1;
+        bouncedAmount = round2(bouncedAmount + chqAmt);
+      } else {
+        pendingCount += 1;
+        pendingAmount = round2(pendingAmount + chqAmt);
+        column3PendingPdCheques.push({
+          maturityDate: chqDateYmd,
+          receivedDate: chq.receivedDateYmd || formatColomboYMD(chq.createdAt),
+          chequeNumber: chq.chequeNumber || '-',
+          bankName: chq.bankName || '-',
+          invoiceNumbersText: chq.invoiceNumberText || '-',
+          description: chq.chequeDescription || '',
+          amount: chqAmt,
+          isOverdue: Boolean(chq.isOverdue),
+        });
+      }
+    }
+
+    column1Bills.sort((a, b) => a.date.localeCompare(b.date));
+    column2Payments.sort((a, b) => a.date.localeCompare(b.date));
+    column3PendingPdCheques.sort((a, b) => a.maturityDate.localeCompare(b.maturityDate));
+
+    const unappliedReturnCredit = Math.max(0, round2(totalCreditReturnBills - totalReturnCreditAppliedToOrders));
+    const reconciledDebt = Math.max(0, round2(positiveInvoiceDue - unappliedReturnCredit));
+    const storedBal = round2(Number(customer.outstandingBalance) || 0);
+    const outstandingDue = round2(Math.max(storedBal, reconciledDebt));
+
+    const netBilled = round2(totalBilled - totalReturns);
+    const totalPaidAndRealized = round2(totalCashAndCardPaid + clearedAmount);
+    const openUncoveredDue = Math.max(0, round2(outstandingDue - pendingAmount));
+
+    return {
+      customer: {
+        id: customer.id,
+        name: customer.name,
+        phone: customer.phone,
+        address: customer.address || '',
+        city: customer.city || '',
+        town: resolveTownName(customer.city, customer.address),
+        creditLimit: round2(Number(customer.creditLimit) || 0),
+        outstandingBalance: outstandingDue,
+      },
+      period: {
+        firstBillDate,
+        lastActivityDate,
+        fromDate,
+        toDate,
+      },
+      summary: {
+        totalBilled,
+        totalReturns,
+        netBilled,
+        totalCashAndCardPaid,
+        totalClearedCheques: { count: clearedCount, amount: clearedAmount },
+        totalPaidAndRealized,
+        totalPendingPdCheques: { count: pendingCount, amount: pendingAmount },
+        totalBouncedCheques: { count: bouncedCount, amount: bouncedAmount },
+        outstandingDue,
+        openUncoveredDue,
+      },
+      column1Bills,
+      column2Payments,
+      column3PendingPdCheques,
     };
   }
 }
