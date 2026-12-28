@@ -3450,18 +3450,39 @@ export class ReportService {
     dateFilter: DateFilterResult,
     repUserId?: number,
     descriptionFilter?: string,
-    searchFilter?: string
+    searchFilter?: string,
+    customerId?: number
   ) {
     const { startDate, endDate } = dateFilter;
+    const validCustomerId =
+      customerId && !isNaN(Number(customerId)) && Number(customerId) > 0
+        ? Number(customerId)
+        : undefined;
 
     // 1. Trigger automated reconciliation of matured post-dated cheques before compiling report
     try {
-      await PaymentService.reconcileMaturedCheques();
+      await PaymentService.reconcileMaturedCheques(
+        validCustomerId ? { customerId: validCustomerId } : undefined
+      );
     } catch (err) {
       console.error('[ReportService.getChequesReport] Warning: reconcileMaturedCheques failed:', err);
     }
 
-    // Fetch all cheque payments linked to non-cancelled orders matching created/assigned rep
+    // Fetch selected customer metadata when customerId filter is active
+    const selectedCustomer = validCustomerId
+      ? await prisma.customer.findUnique({
+          where: { id: validCustomerId },
+          select: {
+            id: true,
+            name: true,
+            phone: true,
+            address: true,
+            city: true,
+          },
+        })
+      : null;
+
+    // Fetch all cheque payments linked to non-cancelled orders matching created/assigned rep & optional customer
     const repCondition = repUserId && !isNaN(Number(repUserId)) && Number(repUserId) > 0
       ? {
           OR: [
@@ -3475,6 +3496,7 @@ export class ReportService {
       method: 'CHEQUE',
       order: {
         status: { not: OrderStatus.CANCELLED },
+        ...(validCustomerId ? { customerId: validCustomerId } : {}),
         ...repCondition,
       },
       // Strict Maturity Date (chequeDate) period filtering:
@@ -3617,6 +3639,7 @@ export class ReportService {
     return {
       module: 'cheques',
       dateFilter,
+      selectedCustomer: selectedCustomer || null,
       filterDescription: descriptionFilter && descriptionFilter.toUpperCase() !== 'ALL' ? descriptionFilter.trim() : undefined,
       filterSearch: searchFilter?.trim() || undefined,
       descriptionTags,
@@ -4232,7 +4255,8 @@ export class ReportService {
     productId?: number,
     sizeFilter?: string,
     descriptionFilter?: string,
-    searchFilter?: string
+    searchFilter?: string,
+    customerId?: number
   ) {
     switch (module) {
       case 'sales':
@@ -4254,7 +4278,7 @@ export class ReportService {
       case 'audit':
         return this.getAuditReport(filter);
       case 'cheques':
-        return this.getChequesReport(filter, repUserId, descriptionFilter, searchFilter);
+        return this.getChequesReport(filter, repUserId, descriptionFilter, searchFilter, customerId);
       case 'expenses':
         return this.getExpensesReport(filter, categoryId, subCategoryId);
       case 'customers':

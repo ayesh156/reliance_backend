@@ -108,7 +108,12 @@ export async function getReportData(req: Request, res: Response): Promise<void> 
       : undefined;
   const queryDescription = req.query.description ? String(req.query.description) : undefined;
   const querySearch = req.query.search ? String(req.query.search) : undefined;
-  const report = await reportService.getReportData(moduleParam, dateFilter, effectiveRepUserId, queryCategoryId, querySubCategoryId, queryStage, queryViewMode, queryProductId, querySize, queryDescription, querySearch);
+  const rawCustomerId = req.query.customerId ? String(req.query.customerId).trim() : '';
+  const queryCustomerId =
+    rawCustomerId && rawCustomerId.toUpperCase() !== 'ALL' && !isNaN(Number(rawCustomerId)) && Number(rawCustomerId) > 0
+      ? Number(rawCustomerId)
+      : undefined;
+  const report = await reportService.getReportData(moduleParam, dateFilter, effectiveRepUserId, queryCategoryId, querySubCategoryId, queryStage, queryViewMode, queryProductId, querySize, queryDescription, querySearch, queryCustomerId);
 
   res.status(200).json({
     success: true,
@@ -254,13 +259,24 @@ export async function downloadReportPdf(req: Request, res: Response): Promise<vo
       : undefined;
   const queryDescription = req.query.description ? String(req.query.description) : undefined;
   const querySearch = req.query.search ? String(req.query.search) : undefined;
-  const report = await reportService.getReportData(moduleParam, dateFilter, effectiveRepUserId, queryCategoryId, querySubCategoryId, queryStage, queryViewMode, queryProductId, querySize, queryDescription, querySearch);
+  const rawCustomerId = req.query.customerId ? String(req.query.customerId).trim() : '';
+  const queryCustomerId =
+    rawCustomerId && rawCustomerId.toUpperCase() !== 'ALL' && !isNaN(Number(rawCustomerId)) && Number(rawCustomerId) > 0
+      ? Number(rawCustomerId)
+      : undefined;
+  const report = await reportService.getReportData(moduleParam, dateFilter, effectiveRepUserId, queryCategoryId, querySubCategoryId, queryStage, queryViewMode, queryProductId, querySize, queryDescription, querySearch, queryCustomerId);
   const pdfDoc = ReportPdfService.generate(moduleParam, report, req.user, queryStage);
 
   const dateTag = formatColomboYMD(dateFilter.startDate);
+  const selectedCustSlug =
+    moduleParam === 'cheques' && (report as any)?.selectedCustomer?.name
+      ? `-${String((report as any).selectedCustomer.name).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40)}`
+      : '';
   const filename =
     moduleParam === 'production'
       ? buildBackendProductionFilename(queryStage, queryViewMode, dateFilter.startDate, dateFilter.endDate)
+      : moduleParam === 'cheques'
+      ? `reliance-cheque-ledger${selectedCustSlug}-${dateTag}.pdf`
       : `reliance-${moduleParam}-report-${dateTag}.pdf`;
 
   res.setHeader('Content-Type', 'application/pdf');
