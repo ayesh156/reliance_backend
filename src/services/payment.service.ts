@@ -26,6 +26,37 @@ export interface EditPaymentDTO {
 }
 
 export class PaymentService {
+  private static lastGlobalReconcileAt = 0;
+  private static reconcileInFlight: Promise<{ reconciledCount: number; reconciledIds: number[] }> | null = null;
+  private static readonly RECONCILE_THROTTLE_MS = 30_000;
+
+  /**
+   * Enforces permanent immutability on returned (BOUNCED) cheques across the target
+   * payment and all sibling rows in its physical cheque group.
+   */
+  private static async assertChequeNotBouncedTx(
+    tx: any,
+    orderPayment: any,
+    explicitPaymentIds?: number[]
+  ): Promise<void> {
+    if (String(orderPayment?.method || '').toUpperCase() !== 'CHEQUE') {
+      return;
+    }
+    if (String(orderPayment?.chequeStatus || '').toUpperCase() === 'BOUNCED') {
+      throw new HttpException(
+        400,
+        'Returned (bounced) cheques are permanently locked and cannot be edited or modified.'
+      );
+    }
+    const siblings = await this.resolveSiblingChequePayments(tx, orderPayment, explicitPaymentIds);
+    if (siblings.some((s: any) => String(s?.chequeStatus || '').toUpperCase() === 'BOUNCED')) {
+      throw new HttpException(
+        400,
+        'Returned (bounced) cheques are permanently locked and cannot be edited or modified.'
+      );
+    }
+  }
+
   /**
    * Void / Delete Payment with automated ledger and debt balance rollback
    */
@@ -54,6 +85,8 @@ export class PaymentService {
       });
 
       if (orderPayment) {
+        await this.assertChequeNotBouncedTx(tx, orderPayment);
+
         const voidedAmount = Number(orderPayment.amount) || 0;
         const currentPaid = Number(orderPayment.order.paidAmount) || 0;
         const newPaidAmount = Math.max(0, Math.round((currentPaid - voidedAmount) * 100) / 100);
@@ -280,6 +313,8 @@ export class PaymentService {
       });
 
       if (orderPayment) {
+        await this.assertChequeNotBouncedTx(tx, orderPayment);
+
         const sourceOrderId = orderPayment.orderId;
         const requestedTargetOrderId =
           data.targetOrderId !== undefined && data.targetOrderId !== null
@@ -888,191 +923,283 @@ export class PaymentService {
   /**
    * Automated reconciliation routine for post-dated cheques (PDCs).
    *
-   * Scans all customer post-dated cheques with status `PENDING` whose maturity date
-   * has elapsed (`chequeDate <= current_date`). Automatically transitions these cheques
-   * to `CLEARED` (Realized) in atomic database transactions without requiring manual clicks.
+   * Automatically clears PENDING cheques 2 full calendar days after their Maturity Date
+   * (`chequeDate <= todayColombo - 2 days` in `Asia/Colombo` UTC+5:30), giving banks a
+   * 2-day clearing grace window for bounce/return handling.
    *
-   * Synchronizes the associated invoice payment ledger, updates structured order notes
-   * (`notes.cheques` & `notes.splitPayments`), ensures order paid amounts and status are
-   * consistent, and updates customer debt balances seamlessly.
+   * Transitions all eligible sibling rows in each physical cheque group atomically inside
+   * `prisma.$transaction`, synchronizes structured order notes (`notes.cheques` &
+   * `notes.splitPayments`), updates `Order.paidAmount` / `Order.status`, and reconciles
+   * `Customer.outstandingBalance`.
    *
-   * @param options Optional filter by customerId or orderId for targeted lazy reconciliation.
+   * @param options Optional filter by customerId/orderId or `force: true` to bypass the 30s throttle.
    * @returns Object detailing count and IDs of reconciled cheques.
    */
-  static async reconcileMaturedCheques(options?: { customerId?: number; orderId?: number }): Promise<{
+  static async reconcileMaturedCheques(options?: {
+    customerId?: number;
+    orderId?: number;
+    force?: boolean;
+  }): Promise<{
     reconciledCount: number;
     reconciledIds: number[];
   }> {
-    // Normalize to end of the current Sri Lanka (Asia/Colombo, UTC+5:30) calendar day
-    // so UTC server clocks never prematurely realize a future-dated post-dated cheque.
-    const todayColomboYmd = toColomboYMD(new Date());
-    const endOfToday = new Date(`${todayColomboYmd}T23:59:59.999+05:30`);
-
-    const whereClause: any = {
-      method: 'CHEQUE',
-      chequeStatus: ChequeStatus.PENDING,
-      chequeDate: {
-        not: null,
-        lte: endOfToday,
-      },
-      order: {
-        status: { not: OrderStatus.CANCELLED },
-        ...(options?.customerId ? { customerId: Number(options.customerId) } : {}),
-        ...(options?.orderId ? { id: Number(options.orderId) } : {}),
-      },
-    };
-
-    const maturedPayments = await prisma.orderPayment.findMany({
-      where: whereClause,
-      include: {
-        order: {
-          include: {
-            customer: true,
-          },
-        },
-      },
-    });
-
-    if (maturedPayments.length === 0) {
-      return { reconciledCount: 0, reconciledIds: [] };
+    const isScoped = Boolean(options?.customerId || options?.orderId);
+    if (!isScoped && !options?.force) {
+      if (this.reconcileInFlight) {
+        return await this.reconcileInFlight;
+      }
+      if (Date.now() - this.lastGlobalReconcileAt < this.RECONCILE_THROTTLE_MS) {
+        return { reconciledCount: 0, reconciledIds: [] };
+      }
     }
 
-    const reconciledIds: number[] = [];
+    const executeReconcile = async (): Promise<{
+      reconciledCount: number;
+      reconciledIds: number[];
+    }> => {
+      try {
+        // Compute Sri Lanka (Asia/Colombo, UTC+5:30) local today minus 2 calendar days
+        // so cheques maturing today or yesterday remain PENDING for the 2-day clearing window.
+        const todayColomboYmd = toColomboYMD(new Date());
+        const [y, m, d] = todayColomboYmd.split('-').map(Number);
+        const cutoffUtc = new Date(Date.UTC(y, m - 1, d - 2));
+        const cutoffYmd = cutoffUtc.toISOString().slice(0, 10);
+        const cutoffEndOfDay = new Date(`${cutoffYmd}T23:59:59.999+05:30`);
 
-    await prisma.$transaction(async (tx) => {
-      for (const cp of maturedPayments) {
-        // 1. Transition cheque status to CLEARED
-        await tx.orderPayment.update({
-          where: { id: cp.id },
-          data: {
-            chequeStatus: ChequeStatus.CLEARED,
+        const whereClause: any = {
+          method: 'CHEQUE',
+          AND: [
+            {
+              OR: [
+                { chequeStatus: ChequeStatus.PENDING },
+                { chequeStatus: null },
+              ],
+            },
+            {
+              OR: [
+                { chequeDate: { lte: cutoffEndOfDay } },
+                { chequeDate: null, createdAt: { lte: cutoffEndOfDay } },
+              ],
+            },
+          ],
+          order: {
+            status: { not: OrderStatus.CANCELLED },
+            ...(options?.customerId ? { customerId: Number(options.customerId) } : {}),
+            ...(options?.orderId ? { id: Number(options.orderId) } : {}),
+          },
+        };
+
+        const maturedPayments = await prisma.orderPayment.findMany({
+          where: whereClause,
+          include: {
+            order: {
+              include: {
+                customer: true,
+              },
+            },
           },
         });
-        reconciledIds.push(cp.id);
 
-        // 2. Synchronize structured order notes JSON if it contains cheque metadata
-        if (cp.order && cp.order.notes) {
-          let current: any = cp.order.notes;
-          let userNotes = '';
-          let splitPayments: any[] = [];
-          let cheques: any[] = [];
-          let rawParsed: any = {};
-          let parsedSuccessfully = false;
+        if (maturedPayments.length === 0) {
+          if (!isScoped) this.lastGlobalReconcileAt = Date.now();
+          return { reconciledCount: 0, reconciledIds: [] };
+        }
+
+        // Group matured payments by physical cheque key so each group reconciles atomically
+        // and one malformed legacy row never aborts reconciliation for other cheques.
+        const groupedPayments = new Map<string, any[]>();
+        for (const mp of maturedPayments) {
+          const gKey = computePhysicalChequeGroupKey(mp);
+          const list = groupedPayments.get(gKey);
+          if (list) {
+            list.push(mp);
+          } else {
+            groupedPayments.set(gKey, [mp]);
+          }
+        }
+
+        const reconciledIds: number[] = [];
+        const processedPaymentIds = new Set<number>();
+
+        for (const [groupKey, seedRows] of groupedPayments.entries()) {
+          const unvisited = seedRows.filter((r) => !processedPaymentIds.has(r.id));
+          if (unvisited.length === 0) continue;
 
           try {
-            while (typeof current === 'string' && current.trim().startsWith('{')) {
-              current = JSON.parse(current);
-            }
-            if (typeof current === 'object' && current !== null) {
-              rawParsed = current;
-              userNotes = current.userNotes || '';
-              if (Array.isArray(current.splitPayments)) splitPayments = current.splitPayments;
-              if (Array.isArray(current.cheques)) cheques = current.cheques;
-              parsedSuccessfully = true;
-            }
-          } catch {}
-
-          if (parsedSuccessfully) {
-            let notesModified = false;
-
-            let targetChqNo = '';
-            if (cp.reference) {
-              const match = /Cheque\s*#?([^\s(]+)/i.exec(cp.reference);
-              if (match) targetChqNo = match[1];
-            }
-
-            if (cheques.length > 0) {
-              cheques = cheques.map((c: any) => {
-                const matchNumber = Boolean(targetChqNo && c.chequeNumber && (c.chequeNumber === targetChqNo || targetChqNo.includes(c.chequeNumber)));
-                const matchAmount = Math.abs((Number(c.amount) || 0) - (Number(cp.amount) || 0)) < 0.01;
-                if ((matchNumber || matchAmount) && c.status !== 'CLEARED' && c.status !== 'BOUNCED') {
-                  notesModified = true;
-                  return { ...c, status: 'CLEARED' };
+            await prisma.$transaction(async (tx) => {
+              // Resolve all sibling rows in this physical cheque group
+              const groupMap = new Map<number, any>();
+              for (const mp of unvisited) {
+                const siblings = await this.resolveSiblingChequePayments(tx, mp);
+                for (const sib of siblings) {
+                  const sibStatus = String(sib.chequeStatus || 'PENDING').toUpperCase();
+                  if (
+                    (!sib.chequeStatus || sibStatus === 'PENDING') &&
+                    !processedPaymentIds.has(sib.id) &&
+                    !groupMap.has(sib.id)
+                  ) {
+                    groupMap.set(sib.id, sib);
+                  }
                 }
-                return c;
-              });
-            }
+              }
 
-            if (splitPayments.length > 0) {
-              splitPayments = splitPayments.map((s: any) => {
-                const matchAmount = Math.abs((Number(s.amount) || 0) - (Number(cp.amount) || 0)) < 0.01;
-                if (String(s.method).toUpperCase() === 'CHEQUE' && matchAmount && s.status !== 'CLEARED' && s.status !== 'BOUNCED') {
-                  notesModified = true;
-                  return { ...s, status: 'CLEARED' };
+              const targetsToClear = Array.from(groupMap.values());
+              if (targetsToClear.length === 0) return;
+
+              for (const cp of targetsToClear) {
+                processedPaymentIds.add(cp.id);
+
+                // 1. Transition cheque status to CLEARED and backfill null chequeDate from createdAt
+                await tx.orderPayment.update({
+                  where: { id: cp.id },
+                  data: {
+                    chequeStatus: ChequeStatus.CLEARED,
+                    ...(cp.chequeDate === null ? { chequeDate: cp.createdAt } : {}),
+                  },
+                });
+                reconciledIds.push(cp.id);
+
+                // 2. Synchronize structured order notes JSON if it contains cheque metadata
+                if (cp.order && cp.order.notes) {
+                  let current: any = cp.order.notes;
+                  let userNotes = '';
+                  let splitPayments: any[] = [];
+                  let cheques: any[] = [];
+                  let rawParsed: any = {};
+                  let parsedSuccessfully = false;
+
+                  try {
+                    while (typeof current === 'string' && current.trim().startsWith('{')) {
+                      current = JSON.parse(current);
+                    }
+                    if (typeof current === 'object' && current !== null) {
+                      rawParsed = current;
+                      userNotes = current.userNotes || '';
+                      if (Array.isArray(current.splitPayments)) splitPayments = current.splitPayments;
+                      if (Array.isArray(current.cheques)) cheques = current.cheques;
+                      parsedSuccessfully = true;
+                    }
+                  } catch {}
+
+                  if (parsedSuccessfully) {
+                    let notesModified = false;
+
+                    let targetChqNo = '';
+                    if (cp.reference) {
+                      const match = /Cheque\s*#?([^\s(]+)/i.exec(cp.reference);
+                      if (match) targetChqNo = match[1];
+                    }
+
+                    if (cheques.length > 0) {
+                      cheques = cheques.map((c: any) => {
+                        const matchNumber = Boolean(targetChqNo && c.chequeNumber && (c.chequeNumber === targetChqNo || targetChqNo.includes(c.chequeNumber)));
+                        const matchAmount = Math.abs((Number(c.amount) || 0) - (Number(cp.amount) || 0)) < 0.01;
+                        if ((matchNumber || matchAmount) && c.status !== 'CLEARED' && c.status !== 'BOUNCED') {
+                          notesModified = true;
+                          return { ...c, status: 'CLEARED' };
+                        }
+                        return c;
+                      });
+                    }
+
+                    if (splitPayments.length > 0) {
+                      splitPayments = splitPayments.map((s: any) => {
+                        const matchAmount = Math.abs((Number(s.amount) || 0) - (Number(cp.amount) || 0)) < 0.01;
+                        if (String(s.method).toUpperCase() === 'CHEQUE' && matchAmount && s.status !== 'CLEARED' && s.status !== 'BOUNCED') {
+                          notesModified = true;
+                          return { ...s, status: 'CLEARED' };
+                        }
+                        return s;
+                      });
+                    }
+
+                    if (notesModified) {
+                      const updatedNotes = JSON.stringify({
+                        ...rawParsed,
+                        userNotes,
+                        cheques,
+                        splitPayments,
+                      });
+                      await tx.order.update({
+                        where: { id: cp.orderId },
+                        data: { notes: updatedNotes },
+                      });
+                    }
+                  }
                 }
-                return s;
-              });
-            }
+              }
 
-            if (notesModified) {
-              const updatedNotes = JSON.stringify({
-                ...rawParsed,
-                userNotes,
-                cheques,
-                splitPayments,
-              });
-              await tx.order.update({
-                where: { id: cp.orderId },
-                data: { notes: updatedNotes },
-              });
-            }
-          }
-        }
-      }
+              // 3. Synchronize Order.totalAmount, Order.paidAmount, Order.status, and Customer.outstandingBalance
+              const touchedOrderIds = Array.from(new Set(targetsToClear.map((cp) => cp.orderId)));
+              for (const oid of touchedOrderIds) {
+                const ord = await tx.order.findUnique({
+                  where: { id: oid },
+                  include: {
+                    payments: true,
+                    customer: { select: { id: true, outstandingBalance: true } },
+                  },
+                });
+                if (!ord) continue;
 
-      // 3. Synchronize Order.totalAmount, Order.paidAmount, Order.status, and Customer.outstandingBalance
-      //    for every order touched by matured cheques so realized cheques never leave paidAmount = 0.
-      const touchedOrderIds = Array.from(new Set(maturedPayments.map((cp) => cp.orderId)));
-      for (const oid of touchedOrderIds) {
-        const ord = await tx.order.findUnique({
-          where: { id: oid },
-          include: {
-            payments: true,
-            customer: { select: { id: true, outstandingBalance: true } },
-          },
-        });
-        if (!ord) continue;
+                const reconciled = computeReconciledOrderAmounts({
+                  totalAmount: ord.totalAmount,
+                  paidAmount: ord.paidAmount,
+                  subtotal: ord.subtotal,
+                  discount: ord.discount,
+                  isReturnBill: ord.isReturnBill,
+                  notes: ord.notes,
+                  payments: ord.payments,
+                });
 
-        const reconciled = computeReconciledOrderAmounts({
-          totalAmount: ord.totalAmount,
-          paidAmount: ord.paidAmount,
-          subtotal: ord.subtotal,
-          discount: ord.discount,
-          isReturnBill: ord.isReturnBill,
-          notes: ord.notes,
-          payments: ord.payments,
-        });
+                const targetStatus =
+                  reconciled.effectiveDue <= 0.01 ? OrderStatus.PAID : ord.status;
 
-        const targetStatus =
-          reconciled.effectiveDue <= 0.01 ? OrderStatus.PAID : ord.status;
+                if (reconciled.needsOrderSync || ord.status !== targetStatus) {
+                  await tx.order.update({
+                    where: { id: ord.id },
+                    data: {
+                      totalAmount: reconciled.effectiveTotal,
+                      paidAmount: reconciled.effectivePaid,
+                      status: targetStatus,
+                      updatedAt: new Date(),
+                    },
+                  });
 
-        if (reconciled.needsOrderSync || ord.status !== targetStatus) {
-          await tx.order.update({
-            where: { id: ord.id },
-            data: {
-              totalAmount: reconciled.effectiveTotal,
-              paidAmount: reconciled.effectivePaid,
-              status: targetStatus,
-              updatedAt: new Date(),
-            },
-          });
-
-          if (ord.customerId && reconciled.healedDueDelta > 0.01) {
-            const currentBal = Number(ord.customer?.outstandingBalance) || 0;
-            const nextBal = Math.max(0, Math.round((currentBal - reconciled.healedDueDelta) * 100) / 100);
-            await tx.customer.update({
-              where: { id: ord.customerId },
-              data: { outstandingBalance: nextBal },
+                  if (ord.customerId && reconciled.healedDueDelta > 0.01) {
+                    const currentBal = Number(ord.customer?.outstandingBalance) || 0;
+                    const nextBal = Math.max(0, Math.round((currentBal - reconciled.healedDueDelta) * 100) / 100);
+                    await tx.customer.update({
+                      where: { id: ord.customerId },
+                      data: { outstandingBalance: nextBal },
+                    });
+                  }
+                }
+              }
             });
+          } catch (groupErr) {
+            console.error(`[reconcileMaturedCheques] Group ${groupKey} failed:`, groupErr);
           }
         }
-      }
-    });
 
-    return {
-      reconciledCount: reconciledIds.length,
-      reconciledIds,
+        if (!isScoped) this.lastGlobalReconcileAt = Date.now();
+        return {
+          reconciledCount: reconciledIds.length,
+          reconciledIds,
+        };
+      } catch (err) {
+        console.error('[reconcileMaturedCheques] Failed:', err);
+        throw err;
+      }
     };
+
+    if (!isScoped) {
+      this.reconcileInFlight = executeReconcile().finally(() => {
+        this.reconcileInFlight = null;
+      });
+      return await this.reconcileInFlight;
+    }
+
+    return await executeReconcile();
   }
 
   /**
@@ -1135,6 +1262,15 @@ export class PaymentService {
     endDate?: string;
     customerId?: number;
   }) {
+    // Auto-clear matured cheques (2+ days past maturity in Asia/Colombo) before querying
+    try {
+      await this.reconcileMaturedCheques(
+        filters?.customerId ? { customerId: Number(filters.customerId) } : undefined
+      );
+    } catch (err) {
+      console.error('[PaymentService.getCustomerCheques] Warning: reconcileMaturedCheques failed:', err);
+    }
+
     const rawDateField = String(filters?.dateField || 'chequeDate').toLowerCase();
     const dateField: 'chequeDate' | 'createdAt' =
       rawDateField === 'createdat' || rawDateField === 'received' ? 'createdAt' : 'chequeDate';
@@ -1391,6 +1527,15 @@ export class PaymentService {
       }
 
       const siblings = await this.resolveSiblingChequePayments(tx, existing, data.paymentIds);
+      if (
+        String(existing.chequeStatus || '').toUpperCase() === 'BOUNCED' ||
+        siblings.some((s: any) => String(s?.chequeStatus || '').toUpperCase() === 'BOUNCED')
+      ) {
+        throw new HttpException(
+          400,
+          'Returned (bounced) cheques are permanently locked and cannot be edited or modified.'
+        );
+      }
       const cleanedDesc =
         data.chequeDescription !== undefined
           ? data.chequeDescription.trim() || null
@@ -1533,6 +1678,15 @@ export class PaymentService {
       }
 
       const siblings = await this.resolveSiblingChequePayments(tx, existing, paymentIds);
+      if (
+        String(existing.chequeStatus || '').toUpperCase() === 'BOUNCED' ||
+        siblings.some((s: any) => String(s?.chequeStatus || '').toUpperCase() === 'BOUNCED')
+      ) {
+        throw new HttpException(
+          400,
+          'Returned (bounced) cheques are permanently locked and cannot be edited or modified.'
+        );
+      }
       const siblingIds = siblings.map((s) => Number(s.id));
       const nextDesc = chequeDescription?.trim() || null;
 

@@ -174,14 +174,18 @@ export function normalizeChequeNumber(rawCheque?: string | null): string {
 /**
  * Checks whether a normalized cheque number is specific enough to safely group
  * legacy records without `chequeGroupId`. Generic placeholders (`#`, `000`, `cheque`)
- * return false so unrelated cheques are never merged.
+ * return false so unrelated cheques are never merged, while valid short numeric
+ * cheque numbers like `#000080` (normalized to `"80"`) are still consolidated.
  */
 function isMeaningfulChequeNumber(normalized: string): boolean {
-  if (!normalized || normalized.length < 3) return false;
-  const genericSet = new Set(['#', 'cheque', 'chq', '000', '0000', '00000', 'n/a', 'na', 'none', '---']);
+  if (!normalized) return false;
+  const genericSet = new Set(['#', 'cheque', 'chq', '0', '00', '000', '0000', '00000', 'n/a', 'na', 'none', '---']);
   if (genericSet.has(normalized)) return false;
   if (/^0+$/.test(normalized)) return false;
-  return true;
+  if (/^\d+$/.test(normalized)) {
+    return normalized.length >= 2;
+  }
+  return normalized.length >= 3;
 }
 
 /**
@@ -437,31 +441,67 @@ export function extractDescriptionTags(cheques: any[]): {
  * Filters consolidated cheques by an optional description/party tag filter
  * (`__EMPTY__` for untagged cheques, or case-insensitive tag/partial match)
  * and/or a free-text search query.
+ *
+ * Strips leading `#` from cheque queries, prevents short leading-zero-stripped
+ * fragments (length < 3, e.g. `#000061` -> `61`) from falsely matching unrelated
+ * cheques like `#118861`, and ranks exact/normalized cheque number matches first.
  */
 export function filterConsolidatedCheques(
   cheques: any[],
   filters?: { description?: string; search?: string }
 ): any[] {
   const descFilter = (filters?.description || '').trim();
-  const searchQ = (filters?.search || '').trim().toLowerCase();
-  const searchDigits = extractDigitsOnly(searchQ);
+  const rawSearch = (filters?.search || '').trim();
+  const cleanSearch = rawSearch.replace(/^#+/, '').trim().toLowerCase();
+  const searchDigits = extractDigitsOnly(cleanSearch);
   const searchDigitsNoZero = searchDigits.replace(/^0+/, '');
+  const normalizedQueryChq = normalizeChequeNumber(cleanSearch);
 
-  return cheques.filter((item) => {
+  const matchedWithRank: Array<{ item: any; rank: number }> = [];
+
+  for (const item of cheques) {
     if (descFilter && descFilter.toUpperCase() !== 'ALL') {
       const itemDesc = normalizeChequeDescription(item.chequeDescription ?? item.description);
       if (descFilter === '__EMPTY__') {
-        if (itemDesc !== '') return false;
+        if (itemDesc !== '') continue;
       } else {
         const normItemDesc = itemDesc.toLowerCase();
         const normFilter = normalizeChequeDescription(descFilter).toLowerCase();
         if (normItemDesc !== normFilter && !normItemDesc.includes(normFilter)) {
-          return false;
+          continue;
         }
       }
     }
 
-    if (searchQ) {
+    if (cleanSearch) {
+      const chqNoLower = String(item.chequeNumber || '').trim().toLowerCase();
+      const chqDigits = extractDigitsOnly(item.chequeNumber);
+      const refDigits = extractDigitsOnly(item.reference || item.rawReference);
+      const chqDigitsNoZero = chqDigits.replace(/^0+/, '');
+      const itemNormalizedChq = normalizeChequeNumber(item.chequeNumber);
+
+      // Rank 0: Exact or normalized cheque number match
+      const isExactChqMatch =
+        (chqNoLower !== '' && chqNoLower !== '-' && chqNoLower === cleanSearch) ||
+        (normalizedQueryChq !== '' && itemNormalizedChq !== '' && itemNormalizedChq === normalizedQueryChq);
+
+      if (isExactChqMatch) {
+        matchedWithRank.push({ item, rank: 0 });
+        continue;
+      }
+
+      // Rank 1: Substring match on cheque number or exact digit sequence (preserving leading zeros)
+      const isChequeSubstringMatch =
+        (chqNoLower !== '' && chqNoLower !== '-' && chqNoLower.includes(cleanSearch)) ||
+        (searchDigits.length >= 2 && (chqDigits.includes(searchDigits) || refDigits.includes(searchDigits))) ||
+        (searchDigitsNoZero.length >= 3 && chqDigitsNoZero.includes(searchDigitsNoZero));
+
+      if (isChequeSubstringMatch) {
+        matchedWithRank.push({ item, rank: 1 });
+        continue;
+      }
+
+      // Rank 2: Customer, bank, description/given-to, invoice, receipt, or amount match
       const allocOrderIds = Array.isArray(item.allocations)
         ? item.allocations.flatMap((a: any) => [
             `#inv${a.orderId}`,
@@ -472,7 +512,6 @@ export function filterConsolidatedCheques(
         : [];
       const amountNum = Number(item.amount) || 0;
       const haystacks = [
-        item.chequeNumber,
         item.bankName,
         item.reference,
         item.rawReference,
@@ -488,26 +527,19 @@ export function filterConsolidatedCheques(
         amountNum.toLocaleString('en-US'),
         ...allocOrderIds,
       ];
-      const textMatch = haystacks.some((h) => String(h || '').toLowerCase().includes(searchQ));
-      if (textMatch) return true;
-
-      // Digits-only & leading-zero-stripped match for cheque numbers, amounts, and invoice IDs
-      if (searchDigits.length >= 2) {
-        const chqDigits = extractDigitsOnly(item.chequeNumber);
-        const refDigits = extractDigitsOnly(item.reference || item.rawReference);
-        const chqDigitsNoZero = chqDigits.replace(/^0+/, '');
-        if (
-          chqDigits.includes(searchDigits) ||
-          refDigits.includes(searchDigits) ||
-          (searchDigitsNoZero && chqDigitsNoZero.includes(searchDigitsNoZero))
-        ) {
-          return true;
-        }
+      const textMatch = haystacks.some((h) => String(h || '').toLowerCase().includes(cleanSearch));
+      if (textMatch) {
+        matchedWithRank.push({ item, rank: 2 });
       }
-
-      return false;
+      continue;
     }
 
-    return true;
-  });
+    matchedWithRank.push({ item, rank: 0 });
+  }
+
+  if (cleanSearch) {
+    matchedWithRank.sort((a, b) => a.rank - b.rank);
+  }
+
+  return matchedWithRank.map((entry) => entry.item);
 }

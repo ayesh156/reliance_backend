@@ -819,6 +819,13 @@ export class CustomerService {
       throw new HttpException(400, 'Invalid customer ID');
     }
 
+    // Auto-clear matured cheques (2+ days past maturity in Asia/Colombo) before building monthly ledger
+    try {
+      await PaymentService.reconcileMaturedCheques({ customerId: id });
+    } catch (err) {
+      console.error('[CustomerService.getCustomerMonthlyLedger] Warning: reconcileMaturedCheques failed:', err);
+    }
+
     const dateFilter = resolveDateFilter({ month: params.month, year: params.year });
     const { startDate, endDate } = dateFilter;
 
@@ -1041,6 +1048,13 @@ export class CustomerService {
     const id = Number(customerId);
     if (!id || isNaN(id)) {
       throw new HttpException(400, 'Invalid customer ID');
+    }
+
+    // Auto-clear matured cheques (2+ days past maturity in Asia/Colombo) before building statement
+    try {
+      await PaymentService.reconcileMaturedCheques({ customerId: id });
+    } catch (err) {
+      console.error('[CustomerService.getCustomerPdStatement] Warning: reconcileMaturedCheques failed:', err);
     }
 
     const customer = await prisma.customer.findUnique({

@@ -294,6 +294,20 @@ async function startServer(): Promise<void> {
     // Prioritize OpenLiteSpeed/environment injected PORT (pipe or numeric), fallback to env.port
     const PORT = process.env.PORT || env.port || 3010;
 
+    // Auto-clear matured cheques (2+ days past maturity in Asia/Colombo) on startup & every 15 minutes
+    const { PaymentService } = await import('./services/payment.service.ts');
+    PaymentService.reconcileMaturedCheques({ force: true }).catch((err) => {
+      console.error('⚠️ Initial reconcileMaturedCheques failed:', err);
+    });
+    const reconcileInterval = setInterval(() => {
+      PaymentService.reconcileMaturedCheques({ force: true }).catch((err) => {
+        console.error('⚠️ Scheduled reconcileMaturedCheques failed:', err);
+      });
+    }, 15 * 60 * 1000);
+    if (typeof reconcileInterval.unref === 'function') {
+      reconcileInterval.unref();
+    }
+
     const server = app.listen(PORT, () => {
       console.log(`🚀 Reliance API running on port ${PORT}`);
       console.log(`🌐 Environment: ${env.nodeEnv}`);
