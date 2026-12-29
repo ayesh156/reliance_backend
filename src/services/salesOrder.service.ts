@@ -4,7 +4,13 @@ import { SalesOrderStatus } from '@prisma/client';
 import { SalesOrderPdfService } from './sales-order-pdf.service.ts';
 import { broadcastLiveEvent, sseGateway } from '../gateways/sse.gateway.ts';
 import notificationService from './notification.service.ts';
-import { parseSizeBreakdownJson, serializeSizeBreakdownJson } from '../utils/sizeMatrix.ts';
+import {
+  parseSizeBreakdownJson,
+  parseSizeStockJson,
+  serializeSizeBreakdownJson,
+  deductHybridSizeStock,
+  type SizeStockEntry,
+} from '../utils/sizeMatrix.ts';
 
 export interface CreateSalesOrderItemInput {
   variantId?: number;
@@ -49,6 +55,71 @@ export interface GetSalesOrdersParams {
 
 export class SalesOrderService {
   /**
+   * Validates live total and per-size warehouse stock availability for all non-return
+   * line items on a presales order without mutating `ProductVariant` stock.
+   */
+  private async validateSalesOrderStockTx(tx: any, items: CreateSalesOrderItemInput[]) {
+    const simulatedByVariant = new Map<
+      number,
+      { stock: number; sizeEntries: SizeStockEntry[]; name: string }
+    >();
+
+    for (const item of items) {
+      const isReturn = Boolean((item as any).isReturn || item.quantity < 0);
+      if (isReturn || !item.variantId) continue;
+
+      const variantId = Number(item.variantId);
+      const qty = Math.max(1, parseInt(String(item.quantity), 10) || 1);
+      let sim = simulatedByVariant.get(variantId);
+
+      if (!sim) {
+        const variant = await tx.productVariant.findUnique({
+          where: { id: variantId },
+          select: {
+            id: true,
+            stock: true,
+            sizeStockJson: true,
+            product: { select: { name: true } },
+          },
+        });
+        if (!variant) {
+          throw new HttpException(404, `Product variant #${variantId} not found`);
+        }
+        sim = {
+          stock: Math.max(0, Number(variant.stock) || 0),
+          sizeEntries: parseSizeStockJson(variant.sizeStockJson),
+          name: variant.product?.name || item.productName || 'Product',
+        };
+        simulatedByVariant.set(variantId, sim);
+      }
+
+      if (sim.stock < qty) {
+        throw new HttpException(
+          400,
+          `Insufficient stock for "${sim.name}". Available: ${sim.stock}, Requested: ${qty}`
+        );
+      }
+
+      if (sim.sizeEntries.length > 0) {
+        const breakdownRaw = item.sizeBreakdownJson ?? item.sizeBreakdown ?? null;
+        const breakdownMap = parseSizeBreakdownJson(breakdownRaw);
+        try {
+          const result = deductHybridSizeStock(sim.stock, sim.sizeEntries, breakdownMap, qty);
+          sim.stock = result.newTotalStock;
+          sim.sizeEntries = result.updatedEntries;
+        } catch (err: any) {
+          throw new HttpException(
+            400,
+            err?.message || `Insufficient size stock for "${sim.name}"`
+          );
+        }
+      } else {
+        sim.stock -= qty;
+      }
+    }
+  }
+
+  /**
    * Create a new Presales Order taken by a Field Sales Representative.
    * Supports registered customers or guest / one-time customers on the fly.
    */
@@ -58,6 +129,7 @@ export class SalesOrderService {
     }
 
     const salesOrder = await prisma.$transaction(async (tx) => {
+      await this.validateSalesOrderStockTx(tx, data.items);
       // 1. Resolve customer details (if registered customer was selected)
       let resolvedCustomerName = data.customerName?.trim() || '';
       let resolvedCustomerPhone = data.customerPhone?.trim() || '';
@@ -436,6 +508,7 @@ export class SalesOrderService {
     }
 
     const updatedOrder = await prisma.$transaction(async (tx) => {
+      await this.validateSalesOrderStockTx(tx, data.items);
       // 1. Resolve customer details
       let resolvedCustomerName = data.customerName?.trim() || existing.customerName || '';
       let resolvedCustomerPhone = data.customerPhone?.trim() || existing.customerPhone || '';

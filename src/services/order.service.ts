@@ -114,8 +114,8 @@ export function parseOrderStructuredNotes(notes: any) {
 
 /**
  * Atomically deducts stock from a ProductVariant inside a Prisma transaction.
- * When `sizeStockJson` is configured, validates and deducts per-size stock and
- * keeps `ProductVariant.stock` strictly equal to `sum(sizeEntries.stock)`.
+ * Strictly validates total stock (`variant.stock >= qty`) and per-size / hybrid
+ * availability (`deductHybridSizeStock`) before updating `ProductVariant`.
  */
 async function deductVariantStockTx(
   tx: any,
@@ -123,6 +123,13 @@ async function deductVariantStockTx(
   qty: number,
   sizeBreakdownRaw?: string | SizeBreakdownMap | null
 ) {
+  if (variant.stock < qty) {
+    throw new HttpException(
+      400,
+      `Insufficient stock for "${variant.product?.name || 'Product'}" (${variant.size || 'N/A'}/${variant.color || 'N/A'}). Available: ${variant.stock}, Requested: ${qty}`
+    );
+  }
+
   const sizeEntries = parseSizeStockJson(variant.sizeStockJson);
   if (sizeEntries.length > 0) {
     const breakdownMap = parseSizeBreakdownJson(sizeBreakdownRaw);
@@ -140,13 +147,6 @@ async function deductVariantStockTx(
       },
     });
     return;
-  }
-
-  if (variant.stock < qty) {
-    throw new HttpException(
-      400,
-      `Insufficient stock for "${variant.product?.name || 'Product'}" (${variant.size || 'N/A'}/${variant.color || 'N/A'}). Available: ${variant.stock}`
-    );
   }
 
   await tx.productVariant.update({
